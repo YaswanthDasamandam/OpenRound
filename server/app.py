@@ -8,6 +8,7 @@ import os
 import secrets
 import sys
 import threading
+import traceback
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from http import HTTPStatus
@@ -206,8 +207,9 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                     self._send_html(404, render_layout("Not Found", "<h1>404 Not Found</h1>"))
         except ServiceError as exc:
             self._send_json(exc.http_status, exc.to_payload())
-        except Exception as exc:  # pragma: no cover
-            self._send_error_json(500, "INTERNAL_ERROR", str(exc))
+        except Exception:  # pragma: no cover
+            traceback.print_exc(file=sys.stderr)
+            self._send_error_json(500, "INTERNAL_ERROR", "Internal server error")
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
@@ -289,8 +291,9 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                 self._send_error_json(404, "NOT_FOUND", "Endpoint not found")
         except ServiceError as exc:
             self._send_json(exc.http_status, exc.to_payload())
-        except Exception as exc:  # pragma: no cover
-            self._send_error_json(500, "INTERNAL_ERROR", str(exc))
+        except Exception:  # pragma: no cover
+            traceback.print_exc(file=sys.stderr)
+            self._send_error_json(500, "INTERNAL_ERROR", "Internal server error")
 
     def do_PUT(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
@@ -315,8 +318,9 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, "NOT_FOUND", "Endpoint not found")
         except ServiceError as exc:
             self._send_json(exc.http_status, exc.to_payload())
-        except Exception as exc:  # pragma: no cover
-            self._send_error_json(500, "INTERNAL_ERROR", str(exc))
+        except Exception:  # pragma: no cover
+            traceback.print_exc(file=sys.stderr)
+            self._send_error_json(500, "INTERNAL_ERROR", "Internal server error")
 
 
 def _maybe_start_embedded_runner() -> None:

@@ -74,6 +74,7 @@ class _IgnoreRule:
     dir_only: bool
     anchored: bool
     has_slash: bool
+    negated: bool = False
 
 
 def _load_ignore_rules(root: Path) -> list[_IgnoreRule]:
@@ -88,8 +89,11 @@ def _load_ignore_rules(root: Path) -> list[_IgnoreRule]:
             continue
         for raw_line in text.splitlines():
             line = raw_line.strip()
-            if not line or line.startswith("#") or line.startswith("!"):
+            if not line or line.startswith("#"):
                 continue
+            negated = line.startswith("!")
+            if negated:
+                line = line[1:].strip()
             dir_only = line.endswith("/")
             if dir_only:
                 line = line.rstrip("/")
@@ -103,21 +107,25 @@ def _load_ignore_rules(root: Path) -> list[_IgnoreRule]:
                         dir_only=dir_only,
                         anchored=anchored,
                         has_slash="/" in line,
+                        negated=negated,
                     )
                 )
     return rules
 
 
 def _matches_ignore_rules(rel_posix: str, name: str, is_dir: bool, rules: list[_IgnoreRule]) -> bool:
+    ignored = False
     for rule in rules:
         if rule.dir_only and not is_dir:
             continue
-        if rule.anchored or rule.has_slash:
-            if fnmatch.fnmatch(rel_posix, rule.pattern):
-                return True
-        elif fnmatch.fnmatch(name, rule.pattern) or fnmatch.fnmatch(rel_posix, rule.pattern):
-            return True
-    return False
+        matched = (
+            fnmatch.fnmatch(rel_posix, rule.pattern)
+            if (rule.anchored or rule.has_slash)
+            else (fnmatch.fnmatch(name, rule.pattern) or fnmatch.fnmatch(rel_posix, rule.pattern))
+        )
+        if matched:
+            ignored = not rule.negated
+    return ignored
 
 
 def _is_ignored(rel_posix: str, name: str, is_dir: bool, rules: list[_IgnoreRule]) -> bool:

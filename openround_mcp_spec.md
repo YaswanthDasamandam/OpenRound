@@ -299,7 +299,33 @@ Polled until `status` is `"verified"` or `"failed"`.
     "locked_upload_id": null
   }
   ```
-- **Output (`failed`):** Returns `status: "failed"`, `failed_gate` (`HYGIENE_GATE | MANIFEST_GATE | SETUP_OR_DOCKER_GATE | TEST_GATE`), `error_code`, `errors[]`, and truncated `logs_tail` (last 4,000 chars).
+- **Output (`failed`):**
+  ```json
+  {
+    "assessment_id": "asmt_8812",
+    "title": "Idempotent Payment Processing API",
+    "revision": 2,
+    "status": "failed",
+    "verification_id": "ver_904",
+    "current_gate": "SETUP_OR_DOCKER_GATE",
+    "checks": {
+      "hygiene_gate_passed": true,
+      "manifest_gate_passed": true,
+      "docker_build_passed": true,
+      "setup_passed": false,
+      "test_execution_valid": false
+    },
+    "failed_gate": "SETUP_OR_DOCKER_GATE",
+    "error_code": "SETUP_FAILED",
+    "errors": ["setup_command exited with code 1"],
+    "logs_tail": "ERROR: No matching distribution found for acme-internal-sdk==1.2.0",
+    "preview_url": "http://127.0.0.1:8787/assessments/asmt_8812/preview",
+    "dashboard_lock_url": "http://127.0.0.1:8787/assessments/asmt_8812/preview",
+    "locked_upload_id": null
+  }
+  ```
+- **Output (`locked_published`):** Same schema with `"status": "locked_published"` and `"locked_upload_id": "upl_3019"`.
+- **Gate & Error Codes:** `failed_gate` is one of `HYGIENE_GATE | MANIFEST_GATE | SETUP_OR_DOCKER_GATE | TEST_GATE`. `error_code` includes `SIZE_LIMIT_EXCEEDED`, `PATH_TRAVERSAL_DETECTED`, `SYMLINK_NOT_ALLOWED`, `FORBIDDEN_FILE_PRESENT`, `MISSING_REQUIRED_FILE`, `INVALID_MANIFEST`, `DOCKER_BUILD_FAILED`, `DOCKER_PULL_FAILED`, `SETUP_FAILED`, `SETUP_TIMEOUT`, `TEST_TIMEOUT`, `TEST_RUNNER_NOT_FOUND`, `TEST_HARNESS_ERROR`, `UNEXPECTED_STARTER_PASS`, `STARTER_TESTS_FAILED`, `REFERENCE_SOLUTION_FAILED`, `VERIFICATION_SUPERSEDED`, `WORKER_LEASE_EXPIRED`.
 
 ---
 

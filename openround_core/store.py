@@ -52,7 +52,6 @@ def get_conn(
         kwargs["isolation_level"] = None
     conn = sqlite3.connect(str(resolved_db), **kwargs)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
     return conn
 
@@ -65,6 +64,7 @@ def init_db(
     get_storage_dir(storage_dir).mkdir(parents=True, exist_ok=True)
     conn = get_conn(db_path=db_path, storage_dir=storage_dir)
     try:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS assessments (
