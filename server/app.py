@@ -7,6 +7,7 @@ import html
 import json
 import os
 import secrets
+import sys
 import tempfile
 import threading
 import uuid
@@ -18,6 +19,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    __package__ = "server"
 
 from .db import get_conn, init_db, resolve_s3_uri, utc_now_iso
 from .spec_data import LIMITS, get_spec_payload

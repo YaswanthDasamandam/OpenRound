@@ -38,7 +38,7 @@ def resolve_paths(
 
 
 def _resolve_api_url(api_url: str | None = None) -> str:
-    raw = api_url or os.environ.get("OPENROUND_API_URL") or "http://127.0.0.1:8000"
+    raw = api_url or os.environ.get("OPENROUND_API_URL") or "http://127.0.0.1:8787"
     return raw.rstrip("/")
 
 
