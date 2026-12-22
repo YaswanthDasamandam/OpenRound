@@ -13,7 +13,7 @@ from typing import Any
 from .packager import PackageError, package_folder
 
 DEFAULT_API_URL = "http://127.0.0.1:8787"
-DEFAULT_TIMEOUT_SEC = 60.0
+DEFAULT_TIMEOUT_SEC = 180.0
 
 
 def _normalize_http_error(exc: urllib.error.HTTPError) -> dict[str, Any]:

@@ -7,6 +7,8 @@
   "limits": {
     "max_compressed_size_mb": 50,
     "max_compressed_size_bytes": 52428800,
+    "max_uncompressed_size_mb": 250,
+    "max_uncompressed_size_bytes": 262144000,
     "max_files": 5000,
     "max_single_file_mb": 5,
     "max_single_file_bytes": 5242880,
@@ -146,7 +148,9 @@
       },
       "run_command": {
         "type": "string",
-        "maxLength": 500
+        "minLength": 1,
+        "maxLength": 500,
+        "description": "Optional shell command to start the application during candidate sessions or dashboard preview; not executed during runner verification."
       },
       "test_command": {
         "type": "string",

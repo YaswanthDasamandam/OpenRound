@@ -107,10 +107,19 @@ def init_db(
                 logs_tail TEXT,
                 preview_url TEXT,
                 started_at TEXT,
-                finished_at TEXT
+                finished_at TEXT,
+                worker_id TEXT,
+                lease_expires_at TEXT
             );
             """
         )
+        existing_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(assessment_verifications)").fetchall()
+        }
+        if "worker_id" not in existing_cols:
+            conn.execute("ALTER TABLE assessment_verifications ADD COLUMN worker_id TEXT")
+        if "lease_expires_at" not in existing_cols:
+            conn.execute("ALTER TABLE assessment_verifications ADD COLUMN lease_expires_at TEXT")
         conn.commit()
     finally:
         conn.close()

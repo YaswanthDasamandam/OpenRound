@@ -62,14 +62,22 @@ def _count_zip_files(raw_zip: bytes) -> int:
 class AssessmentService:
     """Shared state machine used by both REST API (MCP) and HTML Dashboard."""
 
-    def list_assessments(self) -> list[dict[str, Any]]:
+    def list_assessments(self, org_id: str | None = None) -> list[dict[str, Any]]:
         conn = get_conn()
         try:
-            rows = conn.execute(
-                "SELECT assessment_id, org_id, created_by, title, current_revision, "
-                "status, locked_upload_id, created_at, updated_at "
-                "FROM assessments ORDER BY updated_at DESC, created_at DESC"
-            ).fetchall()
+            if org_id is not None:
+                rows = conn.execute(
+                    "SELECT assessment_id, org_id, created_by, title, current_revision, "
+                    "status, locked_upload_id, created_at, updated_at "
+                    "FROM assessments WHERE org_id = ? ORDER BY updated_at DESC, created_at DESC",
+                    (org_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT assessment_id, org_id, created_by, title, current_revision, "
+                    "status, locked_upload_id, created_at, updated_at "
+                    "FROM assessments ORDER BY updated_at DESC, created_at DESC"
+                ).fetchall()
             return [dict(r) for r in rows]
         finally:
             conn.close()
@@ -121,7 +129,7 @@ class AssessmentService:
                     "SELECT * FROM assessments WHERE assessment_id = ?",
                     (assessment_id,),
                 ).fetchone()
-                if asmt is None:
+                if asmt is None or asmt["org_id"] != org_id:
                     raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
                 if asmt["status"] == "locked_published":
                     raise ServiceError(
@@ -159,7 +167,7 @@ class AssessmentService:
             next_rev = current_revision + 1
             upload_id = f"upl_{uuid.uuid4().hex[:8]}"
             ext = "zip" if source_type == "web_zip" else "tar.gz"
-            s3_archive_uri = f"local-s3://{assessment_id}/rev_{next_rev}/archive.{ext}"
+            s3_archive_uri = f"local-s3://{assessment_id}/uploads/{upload_id}/archive.{ext}"
 
             if is_new:
                 conn.execute(
@@ -252,7 +260,7 @@ class AssessmentService:
         finally:
             conn.close()
 
-    def complete_upload(self, upload_id: str) -> dict[str, Any]:
+    def complete_upload(self, upload_id: str, org_id: str | None = None) -> dict[str, Any]:
         conn = get_conn()
         try:
             upload = conn.execute(
@@ -261,6 +269,19 @@ class AssessmentService:
             ).fetchone()
             if upload is None:
                 raise ServiceError(404, "UPLOAD_NOT_FOUND", f"Upload '{upload_id}' not found")
+            if org_id is not None:
+                asmt = conn.execute(
+                    "SELECT org_id FROM assessments WHERE assessment_id = ?",
+                    (upload["assessment_id"],),
+                ).fetchone()
+                if asmt is None or asmt["org_id"] != org_id:
+                    raise ServiceError(404, "UPLOAD_NOT_FOUND", f"Upload '{upload_id}' not found")
+            if upload["status"] != "uploading":
+                raise ServiceError(
+                    409,
+                    "INVALID_UPLOAD_STATE",
+                    f"Upload '{upload_id}' has status '{upload['status']}' and cannot be completed",
+                )
 
             dest_path = resolve_s3_uri(upload["s3_archive_uri"])
             if not dest_path.is_file():
@@ -312,19 +333,21 @@ class AssessmentService:
                 "revision": revision,
                 "status": "uploaded",
                 "sha256": upload["sha256"],
+                "compressed_size_bytes": actual_size,
                 "s3_archive_uri": upload["s3_archive_uri"],
+                "next_step": f"Call verify_assessment with assessment_id='{assessment_id}'.",
             }
         finally:
             conn.close()
 
-    def enqueue_verification(self, assessment_id: str, base_url: str) -> dict[str, Any]:
+    def enqueue_verification(self, assessment_id: str, base_url: str, org_id: str | None = None) -> dict[str, Any]:
         conn = get_conn()
         try:
             asmt = conn.execute(
                 "SELECT * FROM assessments WHERE assessment_id = ?",
                 (assessment_id,),
             ).fetchone()
-            if asmt is None:
+            if asmt is None or (org_id is not None and asmt["org_id"] != org_id):
                 raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
             if asmt["status"] == "locked_published":
                 raise ServiceError(
@@ -392,14 +415,14 @@ class AssessmentService:
         finally:
             conn.close()
 
-    def get_status_payload(self, assessment_id: str, base_url: str) -> dict[str, Any]:
+    def get_status_payload(self, assessment_id: str, base_url: str, org_id: str | None = None) -> dict[str, Any]:
         conn = get_conn()
         try:
             asmt = conn.execute(
                 "SELECT * FROM assessments WHERE assessment_id = ?",
                 (assessment_id,),
             ).fetchone()
-            if asmt is None:
+            if asmt is None or (org_id is not None and asmt["org_id"] != org_id):
                 raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
 
             revision = int(asmt["current_revision"])
@@ -444,14 +467,14 @@ class AssessmentService:
         finally:
             conn.close()
 
-    def lock_assessment(self, assessment_id: str) -> dict[str, Any]:
+    def lock_assessment(self, assessment_id: str, org_id: str | None = None) -> dict[str, Any]:
         conn = get_conn()
         try:
             asmt = conn.execute(
                 "SELECT * FROM assessments WHERE assessment_id = ?",
                 (assessment_id,),
             ).fetchone()
-            if asmt is None:
+            if asmt is None or (org_id is not None and asmt["org_id"] != org_id):
                 raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
             if asmt["status"] == "locked_published":
                 raise ServiceError(409, "ASSESSMENT_LOCKED", f"Assessment '{assessment_id}' is already locked")

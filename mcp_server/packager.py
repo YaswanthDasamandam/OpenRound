@@ -26,6 +26,7 @@ from openround_core.contracts import (
 )
 
 MAX_ARCHIVE_BYTES = LIMITS["max_compressed_size_bytes"]
+MAX_UNCOMPRESSED_BYTES = LIMITS["max_uncompressed_size_bytes"]
 MAX_FILE_BYTES = LIMITS["max_single_file_bytes"]
 MAX_FILE_COUNT = LIMITS["max_files"]
 
@@ -232,13 +233,22 @@ def package_folder(folder_path: str) -> PackageResult:
         )
 
     oversized: list[str] = []
+    total_uncompressed = 0
     for rel_posix in rel_files:
         try:
             size = (root / rel_posix).stat().st_size
         except OSError as exc:
             raise PackageError("INVALID_FOLDER_PATH", f"Cannot stat file {rel_posix}: {exc}") from exc
+        total_uncompressed += size
         if size > MAX_FILE_BYTES:
             oversized.append(f"{rel_posix} ({size} bytes)")
+
+    if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+        raise PackageError(
+            "SIZE_LIMIT_EXCEEDED",
+            f"Uncompressed files total {total_uncompressed} bytes, exceeding the {MAX_UNCOMPRESSED_BYTES} byte limit.",
+            details={"uncompressed_size_bytes": total_uncompressed, "max_uncompressed_size_bytes": MAX_UNCOMPRESSED_BYTES},
+        )
 
     if oversized:
         raise PackageError(

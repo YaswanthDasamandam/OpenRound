@@ -244,7 +244,8 @@ class TestOpenRoundE2E(unittest.TestCase):
         self.assertEqual(status_payload["checks"]["actual_starter_outcome"], "fail")
 
         # Check candidate bundle in .openround_s3 stripped evaluation.md
-        candidate_bundle = self.storage_dir / assessment_id / "rev_2" / "candidate_bundle.tar.gz"
+        upload_id_2 = push_rev2["upload_id"]
+        candidate_bundle = self.storage_dir / assessment_id / "uploads" / upload_id_2 / "candidate_bundle.tar.gz"
         self.assertTrue(candidate_bundle.exists())
         with tarfile.open(candidate_bundle, "r:gz") as tf:
             names = tf.getnames()
@@ -353,7 +354,7 @@ class TestOpenRoundE2E(unittest.TestCase):
             "def add(a: int, b: int) -> int:\n    return a + b\n",
             encoding="utf-8",
         )
-        self._call_mcp_session(
+        push2_res = self._call_mcp_session(
             [
                 {
                     "jsonrpc": "2.0",
@@ -372,6 +373,7 @@ class TestOpenRoundE2E(unittest.TestCase):
                 },
             ]
         )
+        ref_upload_id = json.loads(push2_res[0]["result"]["content"][0]["text"])["upload_id"]
 
         for _ in range(40):
             res = self._call_mcp_session(
@@ -394,7 +396,7 @@ class TestOpenRoundE2E(unittest.TestCase):
         self.assertTrue(status_payload["checks"]["reference_solution_passed"])
         self.assertIn("solution/", status_payload["checks"]["stripped_evaluator_files"])
 
-        bundle = self.storage_dir / asmt_id / "rev_2" / "candidate_bundle.tar.gz"
+        bundle = self.storage_dir / asmt_id / "uploads" / ref_upload_id / "candidate_bundle.tar.gz"
         with tarfile.open(bundle, "r:gz") as tf:
             names = tf.getnames()
             self.assertNotIn("evaluation.md", names)
@@ -408,10 +410,26 @@ class TestOpenRoundE2E(unittest.TestCase):
             ]
         )
         self.assertIn("instructions", init_res[0]["result"])
-        self.assertIn("complexity", init_res[0]["result"]["instructions"])
+        self.assertIn("difficulty", init_res[0]["result"]["instructions"])
         spec_payload = json.loads(init_res[1]["result"]["content"][0]["text"])
         self.assertIn("authoring_guidelines", spec_payload)
         self.assertIn("difficulty_calibration", spec_payload)
+
+        # Verify harness error (No module named) is rejected as TEST_HARNESS_ERROR, not valid starter fail
+        bad_harness = self.tmp_path / "bad_harness"
+        _write_sample_assessment(bad_harness)
+        m_bad = json.loads((bad_harness / "openround.json").read_text(encoding="utf-8"))
+        m_bad["test_command"] = "python -m definitely_missing_test_runner_xyz"
+        (bad_harness / "openround.json").write_text(json.dumps(m_bad, indent=2), encoding="utf-8")
+        bad_pkg = package_folder(str(bad_harness))
+        bad_arch = self.storage_dir / "bad_harness.tar.gz"
+        bad_arch.parent.mkdir(parents=True, exist_ok=True)
+        bad_arch.write_bytes(bad_pkg.archive_bytes)
+
+        from runner.verifier import verify_archive
+        bad_res = verify_archive(str(bad_arch), storage_dir=self.storage_dir, runner_mode="local")
+        self.assertEqual(bad_res["status"], "failed")
+        self.assertEqual(bad_res["error_code"], "TEST_HARNESS_ERROR")
 
         # Verify Gate 1 rejects secret keys uploaded directly via web_zip (bypassing MCP packager)
         import io

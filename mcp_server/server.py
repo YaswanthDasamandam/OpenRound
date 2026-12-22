@@ -18,10 +18,13 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "openround-mcp", "version": "0.1.0"}
 
 AUTHORING_INSTRUCTIONS = (
-    "When creating or updating an OpenRound assessment: "
-    "(1) Call get_assessment_spec first. "
-    "(2) Inspect the user's prompt and local repository to infer mechanics (docker, setup_command, test_command, run_command, tags, locked_test_files). "
-    "(3) ONLY ask the user concise, batched clarifying questions for missing intent details—such as target complexity/difficulty (easy/medium/hard), specific problem focus, or whether to include a reference_solution_dir. If the user already specified those or requested defaults, do NOT ask again; build the folder, push via push_assessment_folder, run verify_assessment, and poll get_assessment_status until verified or failed."
+    "After receiving InitializeResult.instructions or calling get_assessment_spec: "
+    "(1) Infer repository fields from the local folder (docker, setup_command, test_command, run_command, locked_test_files, tags). "
+    "Do not ask the user for values determinable from files. "
+    "(2) Ask only for missing product requirements: difficulty (easy, medium, or hard), expected_starter_outcome (fail or pass), "
+    "whether to include reference_solution_dir, and task focus for README.md and evaluation.md. "
+    "If the user already provided these or requested defaults, use difficulty='medium' (90m), expected_starter_outcome='fail', timeout_sec=120, "
+    "write the files, call push_assessment_folder, call verify_assessment, and poll get_assessment_status until verified or failed."
 )
 
 TOOLS: list[dict[str, Any]] = [

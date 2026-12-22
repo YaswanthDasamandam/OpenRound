@@ -7,6 +7,8 @@ import os
 import sqlite3
 import sys
 import threading
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,18 @@ from openround_core.store import (
     utc_now_iso,
 )
 from runner.verifier import VerificationResult, verify_archive
+
+DEFAULT_LEASE_SEC = 300
+_WORKER_ID = f"wrk_{uuid.uuid4().hex[:8]}"
+
+
+def _lease_expires_iso(seconds: int = DEFAULT_LEASE_SEC) -> str:
+    return (
+        (datetime.now(timezone.utc) + timedelta(seconds=seconds))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 def resolve_paths(
@@ -52,16 +66,49 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 
 
 def _update_current_gate(db_path: Path, verification_id: str, gate_name: str) -> None:
-    """Update current_gate live while verification progresses."""
+    """Update current_gate and renew worker lease while verification progresses."""
     conn = get_connection(db_path)
     try:
         conn.execute(
-            "UPDATE assessment_verifications SET current_gate = ? "
+            "UPDATE assessment_verifications SET current_gate = ?, lease_expires_at = ? "
             "WHERE verification_id = ? AND status = 'verifying'",
-            (gate_name, verification_id),
+            (gate_name, _lease_expires_iso(), verification_id),
         )
     finally:
         conn.close()
+
+
+def _is_job_cancelled(db_path: Path, verification_id: str) -> bool:
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT status FROM assessment_verifications WHERE verification_id = ?",
+            (verification_id,),
+        ).fetchone()
+        return row is None or row["status"] != "verifying"
+    finally:
+        conn.close()
+
+
+def _reap_expired_leases(conn: sqlite3.Connection, now_iso: str) -> None:
+    """Fail orphaned verifying jobs whose worker lease expired."""
+    expired = conn.execute(
+        "SELECT verification_id, assessment_id, revision FROM assessment_verifications "
+        "WHERE status = 'verifying' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+        (now_iso,),
+    ).fetchall()
+    for row in expired:
+        conn.execute(
+            "UPDATE assessment_verifications "
+            "SET status = 'failed', error_code = 'WORKER_LEASE_EXPIRED', "
+            "errors_json = ?, finished_at = ? WHERE verification_id = ? AND status = 'verifying'",
+            (json.dumps(["Verification worker lease expired"]), now_iso, row["verification_id"]),
+        )
+        conn.execute(
+            "UPDATE assessments SET status = 'failed', updated_at = ? "
+            "WHERE assessment_id = ? AND current_revision = ? AND status = 'verifying'",
+            (now_iso, row["assessment_id"], row["revision"]),
+        )
 
 
 def _update_completion(
@@ -156,6 +203,7 @@ def process_next_job(
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            _reap_expired_leases(conn, utc_now_iso())
             job = conn.execute(
                 "SELECT verification_id, assessment_id, upload_id, revision "
                 "FROM assessment_verifications "
@@ -163,7 +211,7 @@ def process_next_job(
                 "ORDER BY rowid ASC LIMIT 1"
             ).fetchone()
             if job is None:
-                conn.execute("ROLLBACK")
+                conn.execute("COMMIT")
                 return None
 
             verification_id: str = job["verification_id"]
@@ -174,9 +222,10 @@ def process_next_job(
 
             cur = conn.execute(
                 "UPDATE assessment_verifications "
-                "SET status = 'verifying', current_gate = 'HYGIENE_GATE', started_at = ? "
+                "SET status = 'verifying', current_gate = 'HYGIENE_GATE', started_at = ?, "
+                "worker_id = ?, lease_expires_at = ? "
                 "WHERE verification_id = ? AND status = 'queued'",
-                (started_at, verification_id),
+                (started_at, _WORKER_ID, _lease_expires_iso(), verification_id),
             )
             if cur.rowcount != 1:
                 conn.execute("ROLLBACK")
@@ -229,6 +278,7 @@ def process_next_job(
                 assessment_id=assessment_id,
                 revision=revision,
                 on_gate=lambda gate: _update_current_gate(resolved_db, verification_id, gate),
+                is_cancelled=lambda: _is_job_cancelled(resolved_db, verification_id),
             )
         except Exception as exc:
             result = {

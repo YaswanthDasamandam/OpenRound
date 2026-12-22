@@ -41,12 +41,19 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
 
     server_version = "OpenRoundHTTP/0.2"
 
+    def setup(self) -> None:
+        self.timeout = 30.0
+        super().setup()
+
     def log_message(self, format: str, *args: Any) -> None:
         sys.stderr.write(
             f"{self.address_string()} - - [{self.log_date_time_string()}] {format % args}\n"
         )
 
     def _base_url(self) -> str:
+        configured = os.environ.get("OPENROUND_PUBLIC_BASE_URL", "").strip()
+        if configured:
+            return configured.rstrip("/")
         host_hdr = self.headers.get("Host")
         if host_hdr:
             return f"http://{host_hdr}"
@@ -110,6 +117,10 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
             return None, False
         return parsed, True
 
+    def _auth_org_id(self) -> str:
+        if os.environ.get("OPENROUND_REQUIRE_AUTH", "false").lower() == "true":
+            return "org_auth"
+        return "org_local"
     def _check_auth(self, path: str) -> bool:
         if path == "/health":
             return True
@@ -161,11 +172,11 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
             elif path == "/v1/assessments/spec":
                 self._send_json(200, get_spec_payload())
             elif path == "/v1/assessments":
-                self._send_json(200, {"assessments": SERVICE.list_assessments()})
+                self._send_json(200, {"assessments": SERVICE.list_assessments(org_id=self._auth_org_id())})
             elif path.startswith("/v1/assessments/") and path.endswith("/status"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4 and parts[0] == "v1" and parts[1] == "assessments" and parts[3] == "status":
-                    self._send_json(200, SERVICE.get_status_payload(unquote(parts[2]), self._base_url()))
+                    self._send_json(200, SERVICE.get_status_payload(unquote(parts[2]), self._base_url(), org_id=self._auth_org_id()))
                 else:
                     self._send_error_json(404, "NOT_FOUND", "Endpoint not found")
             elif path == "/":
@@ -207,6 +218,9 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                 body, ok = self._read_json_body()
                 if not ok or body is None:
                     return
+                auth_enforced = os.environ.get("OPENROUND_REQUIRE_AUTH", "false").lower() == "true"
+                resolved_org = self._auth_org_id() if auth_enforced else str(body.get("org_id") or "org_local")
+                resolved_user = "token_user" if auth_enforced else str(body.get("created_by") or "user_local")
                 res = SERVICE.init_upload(
                     sha256=body.get("sha256", ""),
                     size_bytes=body.get("size_bytes"),
@@ -214,27 +228,27 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                     base_url=self._base_url(),
                     assessment_id=body.get("assessment_id"),
                     source_type=body.get("source_type") or "mcp",
-                    org_id=str(body.get("org_id") or "org_local"),
-                    created_by=str(body.get("created_by") or "user_local"),
+                    org_id=resolved_org,
+                    created_by=resolved_user,
                     title=body.get("title"),
                 )
                 self._send_json(200, res)
             elif path.startswith("/v1/assessments/uploads/") and path.endswith("/complete"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 5 and parts[2] == "uploads" and parts[4] == "complete":
-                    self._send_json(200, SERVICE.complete_upload(unquote(parts[3])))
+                    self._send_json(200, SERVICE.complete_upload(unquote(parts[3]), org_id=self._auth_org_id()))
                 else:
                     self._send_error_json(404, "NOT_FOUND", "Endpoint not found")
             elif path.startswith("/v1/assessments/") and path.endswith("/verify"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4 and parts[1] == "assessments" and parts[3] == "verify":
-                    self._send_json(202, SERVICE.enqueue_verification(unquote(parts[2]), self._base_url()))
+                    self._send_json(202, SERVICE.enqueue_verification(unquote(parts[2]), self._base_url(), org_id=self._auth_org_id()))
                 else:
                     self._send_error_json(404, "NOT_FOUND", "Endpoint not found")
             elif path.startswith("/v1/assessments/") and path.endswith("/lock"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4 and parts[1] == "assessments" and parts[3] == "lock":
-                    self._send_json(200, SERVICE.lock_assessment(unquote(parts[2])))
+                    self._send_json(200, SERVICE.lock_assessment(unquote(parts[2]), org_id=self._auth_org_id()))
                 else:
                     self._send_error_json(404, "NOT_FOUND", "Endpoint not found")
             elif path == "/dashboard/upload-zip":

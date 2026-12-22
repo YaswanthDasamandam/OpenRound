@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import json
 import ntpath
 import re
@@ -59,13 +60,16 @@ def normalize_rel_parts(raw_name: str, *, allow_root_dot: bool = False) -> list[
 
 
 def check_forbidden_archive_parts(parts: list[str], raw_name: str) -> None:
-    """Raise PermissionError if any path segment matches forbidden directories or secret files."""
+    """Raise PermissionError if any path segment matches forbidden directories or secret patterns."""
     for part in parts:
         if part in FORBIDDEN_ARCHIVE_DIRS:
             raise PermissionError(f"Forbidden directory '{part}' in archive: {raw_name}")
     filename = parts[-1]
     if filename in FORBIDDEN_ARCHIVE_FILES or filename.endswith(FORBIDDEN_ARCHIVE_SUFFIXES):
         raise PermissionError(f"Forbidden secret file '{filename}' in archive: {raw_name}")
+    for pattern in IGNORED_SECRET_PATTERNS:
+        if fnmatch.fnmatch(filename, pattern):
+            raise PermissionError(f"Forbidden secret file '{filename}' matching '{pattern}' in archive: {raw_name}")
 
 
 def validate_manifest_dict(
@@ -161,8 +165,8 @@ def validate_manifest_dict(
     if "run_command" in manifest:
         run_cmd = manifest["run_command"]
         max_len = props["run_command"]["maxLength"]
-        if not isinstance(run_cmd, str) or len(run_cmd) > max_len:
-            errors.append(f"'run_command' must be a string (<= {max_len} chars)")
+        if not isinstance(run_cmd, str) or not run_cmd.strip() or len(run_cmd) > max_len:
+            errors.append(f"'run_command' must be a non-empty string (<= {max_len} chars)")
 
     locked_norm: set[str] = set()
     locked = manifest.get("locked_test_files")
