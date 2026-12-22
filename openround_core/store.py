@@ -111,6 +111,13 @@ def init_db(
                 worker_id TEXT,
                 lease_expires_at TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_uploads_asmt_rev
+                ON assessment_uploads (assessment_id, revision);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_uploads_uploaded_rev
+                ON assessment_uploads (assessment_id, revision)
+                WHERE status = 'uploaded';
+            CREATE INDEX IF NOT EXISTS idx_verifications_status_rowid
+                ON assessment_verifications (status, assessment_id);
             """
         )
         existing_cols = {

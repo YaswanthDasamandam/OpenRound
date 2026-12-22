@@ -207,7 +207,7 @@ class OpenRoundClient:
             if _is_timeout_error(exc):
                 return {
                     "error": {
-                        "code": "UPLOAD_TIMEOUT",
+                        "code": "REQUEST_TIMEOUT",
                         "message": f"Archive upload timed out: {exc}",
                     }
                 }
@@ -241,6 +241,8 @@ class OpenRoundClient:
             "assessment_id": assessment_id,
             "source_type": "mcp",
         }
+        if pkg.title:
+            init_payload["title"] = pkg.title
         init_resp = self._request_json("POST", "/v1/assessments/uploads/init", init_payload)
         if "error" in init_resp:
             return init_resp
@@ -281,7 +283,7 @@ class OpenRoundClient:
         if not isinstance(assessment_id, str) or not assessment_id.strip():
             return {
                 "error": {
-                    "code": "INVALID_ARGUMENT",
+                    "code": "INVALID_PARAMS",
                     "message": "assessment_id must be a non-empty string.",
                 }
             }
@@ -293,7 +295,7 @@ class OpenRoundClient:
         if not isinstance(assessment_id, str) or not assessment_id.strip():
             return {
                 "error": {
-                    "code": "INVALID_ARGUMENT",
+                    "code": "INVALID_PARAMS",
                     "message": "assessment_id must be a non-empty string.",
                 }
             }

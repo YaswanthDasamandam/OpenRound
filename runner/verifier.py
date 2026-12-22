@@ -159,7 +159,7 @@ def _run_hygiene_gate(archive_path: Path, clean_dir: Path) -> tuple[str | None, 
                 continue
 
             try:
-                check_forbidden_archive_parts(parts, raw_name)
+                check_forbidden_archive_parts(parts, raw_name, is_dir=is_dir)
             except PermissionError as exc:
                 return "FORBIDDEN_FILE_PRESENT", str(exc)
 
@@ -309,8 +309,16 @@ def _create_candidate_bundle(
     clean_root = clean_dir.resolve()
     ref_norm = reference_solution_dir.strip("/") if reference_solution_dir else None
 
+    def _normalize_tarinfo(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+        ti.mtime = 0
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = ""
+        ti.gname = ""
+        return ti
+
     try:
-        with tarfile.open(tmp_bundle, mode="w:gz") as tf:
+        with tarfile.open(tmp_bundle, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
             for item in sorted(clean_root.rglob("*")):
                 rel_posix = PurePosixPath(item.relative_to(clean_root).as_posix()).as_posix()
                 if rel_posix == "evaluation.md":
@@ -322,7 +330,7 @@ def _create_candidate_bundle(
                     if marker not in stripped:
                         stripped.append(marker)
                     continue
-                tf.add(item, arcname=rel_posix, recursive=False)
+                tf.add(item, arcname=rel_posix, recursive=False, filter=_normalize_tarinfo)
         os.replace(tmp_bundle, output_path)
     finally:
         if tmp_bundle.exists():
@@ -350,7 +358,7 @@ def _apply_reference_solution_overlay(workspace: Path, ref_dir_rel: str) -> None
 class _SandboxBackend(Protocol):
     def prepare(self, exec_dir: Path, manifest: dict[str, Any]) -> tuple[str | None, str | None, str | None]: ...
     def run_setup_command(self, cmd: str, timeout_sec: int) -> subprocess.CompletedProcess[str]: ...
-    def lock_files(self, exec_dir: Path, rel_files: list[str]) -> None: ...
+    def lock_files(self, exec_dir: Path, rel_files: list[str]) -> tuple[str | None, str | None, str | None]: ...
     def run_test_command(self, cmd: str, timeout_sec: int) -> subprocess.CompletedProcess[str]: ...
     def cleanup(self) -> None: ...
 
@@ -359,6 +367,7 @@ class _LocalSandbox:
     def __init__(self) -> None:
         self._exec_dir: Path | None = None
         self._env = os.environ.copy()
+        self._env.pop("OPENROUND_API_TOKEN", None)
         self._env.setdefault("PYTHONIOENCODING", "utf-8")
 
     def prepare(self, exec_dir: Path, manifest: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
@@ -380,9 +389,10 @@ class _LocalSandbox:
     def run_setup_command(self, cmd: str, timeout_sec: int) -> subprocess.CompletedProcess[str]:
         return self._run(cmd, timeout_sec)
 
-    def lock_files(self, exec_dir: Path, rel_files: list[str]) -> None:
+    def lock_files(self, exec_dir: Path, rel_files: list[str]) -> tuple[str | None, str | None, str | None]:
         for rel_file in rel_files:
             os.chmod(exec_dir / rel_file, 0o444)
+        return None, None, None
 
     def run_test_command(self, cmd: str, timeout_sec: int) -> subprocess.CompletedProcess[str]:
         return self._run(cmd, timeout_sec)
@@ -425,7 +435,7 @@ class _DockerSandbox:
                 df_rel = PurePosixPath(Path(docker_cfg["dockerfile"]).as_posix()).as_posix()
                 try:
                     proc = subprocess.run(
-                        ["docker", "build", "-t", self._built_tag, "-f", df_rel, "."],
+                        ["docker", "build", "-t", self._built_tag, "-f", df_rel, "--", "."],
                         cwd=exec_dir,
                         capture_output=True,
                         text=True,
@@ -441,10 +451,10 @@ class _DockerSandbox:
             image_ref = self._built_tag
         else:
             image_ref = docker_cfg["image"]
-            if subprocess.run(["docker", "image", "inspect", image_ref], capture_output=True, timeout=10).returncode != 0:
+            if subprocess.run(["docker", "image", "inspect", "--", image_ref], capture_output=True, timeout=10).returncode != 0:
                 try:
                     pull = subprocess.run(
-                        ["docker", "pull", image_ref],
+                        ["docker", "pull", "--", image_ref],
                         capture_output=True,
                         text=True,
                         timeout=max(timeout_sec, 180),
@@ -483,34 +493,55 @@ class _DockerSandbox:
             timeout=timeout_sec,
         )
 
-    def lock_files(self, exec_dir: Path, rel_files: list[str]) -> None:
+    def lock_files(self, exec_dir: Path, rel_files: list[str]) -> tuple[str | None, str | None, str | None]:
         posix_locked = [PurePosixPath(Path(p).as_posix()).as_posix() for p in rel_files]
-        subprocess.run(
-            ["docker", "exec", self._container_name, "chmod", "-R", "a+rwX", "/workspace"],
-            capture_output=True,
-            text=True,
-            timeout=10,
+        parent_dirs = sorted(
+            {
+                "/workspace"
+                if PurePosixPath(p).parent == PurePosixPath(".")
+                else f"/workspace/{PurePosixPath(p).parent.as_posix()}"
+                for p in posix_locked
+            }
         )
-        subprocess.run(
-            ["docker", "exec", self._container_name, "chown", "0:0", *posix_locked],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        subprocess.run(
-            ["docker", "exec", self._container_name, "chmod", "444", *posix_locked],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        subprocess.run(
-            ["docker", "network", "disconnect", "bridge", self._container_name],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        steps = [
+            (
+                "DOCKER_LOCK_FAILED",
+                "Failed to set workspace permissions",
+                ["docker", "exec", self._container_name, "chmod", "-R", "a+rwX", "/workspace"],
+            ),
+            (
+                "DOCKER_LOCK_FAILED",
+                "Failed to set sticky bit on locked test parent directories",
+                ["docker", "exec", self._container_name, "chown", "0:0", "--", *parent_dirs],
+            ),
+            (
+                "DOCKER_LOCK_FAILED",
+                "Failed to protect locked test parent directories",
+                ["docker", "exec", self._container_name, "chmod", "1777", "--", *parent_dirs],
+            ),
+            (
+                "DOCKER_LOCK_FAILED",
+                "Failed to chown locked_test_files to root",
+                ["docker", "exec", self._container_name, "chown", "0:0", "--", *posix_locked],
+            ),
+            (
+                "DOCKER_LOCK_FAILED",
+                "Failed to chmod locked_test_files read-only",
+                ["docker", "exec", self._container_name, "chmod", "444", "--", *posix_locked],
+            ),
+            (
+                "DOCKER_NETWORK_ISOLATION_FAILED",
+                "Failed to disconnect bridge network before test execution",
+                ["docker", "network", "disconnect", "bridge", self._container_name],
+            ),
+        ]
+        for err_code, err_msg, cmd in steps:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            if proc.returncode != 0:
+                return err_code, f"{err_msg} (exit {proc.returncode})", _tail_logs(proc.stdout, proc.stderr)
         for rel_file in rel_files:
             os.chmod(exec_dir / rel_file, 0o444)
+        return None, None, None
 
     def run_test_command(self, cmd: str, timeout_sec: int) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -592,7 +623,20 @@ def _execute_in_sandbox(
                 )
         checks["setup_passed"] = True
 
-        backend.lock_files(exec_dir, manifest["locked_test_files"])
+        lock_err_code, lock_err_msg, lock_logs = backend.lock_files(exec_dir, manifest["locked_test_files"])
+        if lock_err_code is not None:
+            return (
+                _make_failure(
+                    failed_gate="SETUP_OR_DOCKER_GATE",
+                    error_code=lock_err_code,
+                    errors=[lock_err_msg or "Failed to lock test files"],
+                    checks=checks,
+                    title=title,
+                    logs_tail=lock_logs,
+                ),
+                None,
+                "",
+            )
         try:
             test_proc = backend.run_test_command(manifest["test_command"], timeout_sec)
         except subprocess.TimeoutExpired as exc:

@@ -19,6 +19,7 @@ if __package__ in (None, ""):
 from openround_core.contracts import (
     IGNORED_DIRECTORIES,
     IGNORED_SECRET_FILES,
+    IGNORED_SECRET_PATTERNS,
     IGNORED_SECRET_SUFFIXES,
     LIMITS,
     REQUIRED_FILES as _CONTRACT_REQUIRED_FILES,
@@ -66,6 +67,7 @@ class PackageResult:
     files_count: int
     compressed_size_bytes: int
     stripped_paths: list[str]
+    title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -133,12 +135,16 @@ def _is_ignored(rel_posix: str, name: str, is_dir: bool, rules: list[_IgnoreRule
         if name in IGNORED_DIRS:
             return True
     else:
-        if name in IGNORED_FILES or any(name.endswith(suffix) for suffix in IGNORED_SUFFIXES):
+        if (
+            name in IGNORED_FILES
+            or any(name.endswith(suffix) for suffix in IGNORED_SUFFIXES)
+            or any(fnmatch.fnmatch(name, pattern) for pattern in IGNORED_SECRET_PATTERNS)
+        ):
             return True
     return _matches_ignore_rules(rel_posix, name, is_dir, rules)
 
 
-def _validate_manifest(root: Path, filtered_files: set[str]) -> None:
+def _validate_manifest(root: Path, filtered_files: set[str]) -> str | None:
     """Parse and validate openround.json locally using the canonical contract validator."""
     manifest_path = root / "openround.json"
     try:
@@ -154,7 +160,7 @@ def _validate_manifest(root: Path, filtered_files: set[str]) -> None:
         matches = [f[len(prefix) :] for f in filtered_files if f.startswith(prefix)]
         return len(matches) > 0, matches
 
-    _, err_code, errors = validate_manifest_dict(
+    normalized, err_code, errors = validate_manifest_dict(
         manifest,
         file_exists=_file_exists,
         dir_has_files=_dir_has_files,
@@ -163,6 +169,8 @@ def _validate_manifest(root: Path, filtered_files: set[str]) -> None:
         missing_locked = [e for e in errors if "locked_test_files" in e and "does not exist" in e]
         final_code = "MISSING_REQUIRED_FILE" if missing_locked and len(missing_locked) == len(errors) else err_code
         raise PackageError(final_code, "; ".join(errors), details={"errors": errors})
+    title = normalized.get("title") if isinstance(normalized, dict) else None
+    return title.strip() if isinstance(title, str) and title.strip() else None
 
 
 def _collect_files(root: Path, rules: list[_IgnoreRule]) -> tuple[list[str], list[str]]:
@@ -212,7 +220,8 @@ def _build_deterministic_tar_gz(root: Path, rel_files: list[str]) -> bytes:
                 tarinfo.uname = ""
                 tarinfo.gname = ""
                 tarinfo.type = tarfile.REGTYPE
-                tarinfo.mode = 0o755 if (st_mode & 0o111) else 0o644
+                is_exec = bool(st_mode & 0o111) or data.startswith(b"#!")
+                tarinfo.mode = 0o755 if is_exec else 0o644
                 tar.addfile(tarinfo, io.BytesIO(data))
     return buf.getvalue()
 
@@ -274,7 +283,7 @@ def package_folder(folder_path: str) -> PackageResult:
             details={"missing_files": missing_required},
         )
 
-    _validate_manifest(root, filtered_set)
+    title = _validate_manifest(root, filtered_set)
 
     archive_bytes = _build_deterministic_tar_gz(root, rel_files)
     compressed_size = len(archive_bytes)
@@ -292,4 +301,5 @@ def package_folder(folder_path: str) -> PackageResult:
         files_count=len(rel_files),
         compressed_size_bytes=compressed_size,
         stripped_paths=stripped_paths,
+        title=title,
     )

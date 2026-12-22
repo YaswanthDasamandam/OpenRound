@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -27,6 +28,7 @@ from .service import AssessmentService, ServiceError
 from .views import render_dashboard, render_layout, render_preview_page
 
 MAX_COMPRESSED_BYTES = LIMITS["max_compressed_size_bytes"]
+_SAFE_HOST_RE = re.compile(r"^([A-Za-z0-9.\-]+|\[[0-9A-Fa-f:]+\])(:\d{1,5})?$")
 SERVICE = AssessmentService()
 
 
@@ -55,8 +57,8 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
         configured = os.environ.get("OPENROUND_PUBLIC_BASE_URL", "").strip()
         if configured:
             return configured.rstrip("/")
-        host_hdr = self.headers.get("Host")
-        if host_hdr:
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if host_hdr and _SAFE_HOST_RE.match(host_hdr):
             return f"http://{host_hdr}"
         host, port = self.server.server_address[:2]
         return f"http://{host}:{port}"
@@ -86,9 +88,13 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _read_exact_body(self, limit: int) -> tuple[bytes | None, str | None]:
+    def _read_exact_body(self, limit: int, *, require_length: bool = False) -> tuple[bytes | None, str | None]:
+        if "Transfer-Encoding" in self.headers:
+            return None, "Transfer-Encoding is not supported"
         cl_hdr = self.headers.get("Content-Length")
         if cl_hdr is None:
+            if require_length:
+                return None, "LENGTH_REQUIRED"
             return b"", None
         try:
             length = int(cl_hdr)
@@ -181,13 +187,13 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_error_json(404, "NOT_FOUND", "Endpoint not found")
             elif path == "/":
-                self._send_html(200, render_dashboard(SERVICE.list_assessments()))
+                self._send_html(200, render_dashboard(SERVICE.list_assessments(org_id=self._auth_org_id())))
             elif path.startswith("/assessments/") and path.endswith("/preview"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 3 and parts[0] == "assessments" and parts[2] == "preview":
                     aid = unquote(parts[1])
                     try:
-                        payload = SERVICE.get_status_payload(aid, self._base_url())
+                        payload = SERVICE.get_status_payload(aid, self._base_url(), org_id=self._auth_org_id())
                         self._send_html(200, render_preview_page(aid, payload))
                     except ServiceError as exc:
                         self._send_html(
@@ -229,7 +235,7 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                     files_count=body.get("files_count"),
                     base_url=self._base_url(),
                     assessment_id=body.get("assessment_id"),
-                    source_type=body.get("source_type") or "mcp",
+                    source_type=body["source_type"] if "source_type" in body else "mcp",
                     org_id=resolved_org,
                     created_by=resolved_user,
                     title=body.get("title"),
@@ -260,6 +266,7 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                         archive_bytes=archive_bytes or b"",
                         base_url=self._base_url(),
                         assessment_id=fields.get("assessment_id") or None,
+                        org_id=self._auth_org_id(),
                     )
                     self._redirect(f"/assessments/{aid}/preview")
                 except (ValueError, ServiceError) as exc:
@@ -274,7 +281,7 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                 if len(parts) == 4 and parts[1] == "assessments" and parts[3] == "lock":
                     aid = unquote(parts[2])
                     try:
-                        SERVICE.lock_assessment(aid)
+                        SERVICE.lock_assessment(aid, org_id=self._auth_org_id())
                         self._redirect(f"/assessments/{aid}/preview")
                     except ServiceError as exc:
                         self._send_html(
@@ -304,16 +311,21 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
                 parts = path.strip("/").split("/")
                 if len(parts) == 4 and parts[0] == "v1" and parts[1] == "storage" and parts[2] == "upload":
                     upload_id = unquote(parts[3])
-                    data, err = self._read_exact_body(limit=MAX_COMPRESSED_BYTES)
+                    auth_org = self._auth_org_id()
+                    data, err = self._read_exact_body(limit=MAX_COMPRESSED_BYTES, require_length=True)
+                    if err == "LENGTH_REQUIRED":
+                        SERVICE.mark_upload_failed(upload_id, "UPLOAD_FAILED", org_id=auth_org)
+                        self._send_error_json(411, "LENGTH_REQUIRED", "Content-Length header is required")
+                        return
                     if err == "SIZE_LIMIT_EXCEEDED":
-                        SERVICE.mark_upload_failed(upload_id, "SIZE_LIMIT_EXCEEDED")
+                        SERVICE.mark_upload_failed(upload_id, "SIZE_LIMIT_EXCEEDED", org_id=auth_org)
                         self._send_error_json(413, "SIZE_LIMIT_EXCEEDED", f"Archive exceeds {MAX_COMPRESSED_BYTES} bytes")
                         return
                     if err or data is None:
-                        SERVICE.mark_upload_failed(upload_id, "UPLOAD_FAILED")
+                        SERVICE.mark_upload_failed(upload_id, "UPLOAD_FAILED", org_id=auth_org)
                         self._send_error_json(400, "UPLOAD_FAILED", err or "Failed to read upload body")
                         return
-                    self._send_json(200, SERVICE.store_upload_bytes(upload_id, data))
+                    self._send_json(200, SERVICE.store_upload_bytes(upload_id, data, org_id=auth_org))
                     return
             self._send_error_json(404, "NOT_FOUND", "Endpoint not found")
         except ServiceError as exc:

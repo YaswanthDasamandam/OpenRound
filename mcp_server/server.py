@@ -145,7 +145,9 @@ class MCPServer:
             extra = set(arguments) - {"assessment_id"}
             if extra:
                 return {"error": {"code": "INVALID_PARAMS", "message": f"Unexpected arguments: {', '.join(sorted(extra))}"}}
-            assessment_id = str(arguments.get("assessment_id") or "")
+            assessment_id = arguments.get("assessment_id")
+            if not isinstance(assessment_id, str) or not assessment_id.strip():
+                return {"error": {"code": "INVALID_PARAMS", "message": "'assessment_id' must be a non-empty string."}}
             if name == "verify_assessment":
                 return self.client.verify_assessment(assessment_id=assessment_id)
             return self.client.get_assessment_status(assessment_id=assessment_id)

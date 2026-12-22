@@ -59,11 +59,19 @@ def normalize_rel_parts(raw_name: str, *, allow_root_dot: bool = False) -> list[
     return parts
 
 
-def check_forbidden_archive_parts(parts: list[str], raw_name: str) -> None:
+def check_forbidden_archive_parts(
+    parts: list[str],
+    raw_name: str,
+    *,
+    is_dir: bool = False,
+) -> None:
     """Raise PermissionError if any path segment matches forbidden directories or secret patterns."""
-    for part in parts:
+    dir_parts = parts if is_dir else parts[:-1]
+    for part in dir_parts:
         if part in FORBIDDEN_ARCHIVE_DIRS:
             raise PermissionError(f"Forbidden directory '{part}' in archive: {raw_name}")
+    if is_dir:
+        return
     filename = parts[-1]
     if filename in FORBIDDEN_ARCHIVE_FILES or filename.endswith(FORBIDDEN_ARCHIVE_SUFFIXES):
         raise PermissionError(f"Forbidden secret file '{filename}' in archive: {raw_name}")
@@ -127,6 +135,7 @@ def validate_manifest_dict(
         elif any(not isinstance(t, str) or not t.strip() or len(t) > max_tag_len for t in tags):
             errors.append(f"Every item in 'tags' must be a non-empty string (<= {max_tag_len} chars)")
 
+    normalized = dict(manifest)
     docker_cfg = manifest.get("docker")
     if "docker" in manifest:
         if not isinstance(docker_cfg, dict):
@@ -140,8 +149,11 @@ def validate_manifest_dict(
             if has_image == has_dockerfile:
                 errors.append("'docker' must specify exactly one of 'image' or 'dockerfile'")
             elif has_image:
-                if not isinstance(docker_cfg["image"], str) or not docker_cfg["image"].strip():
-                    errors.append("'docker.image' must be a non-empty string")
+                img_val = docker_cfg["image"]
+                if not isinstance(img_val, str) or not img_val.strip() or img_val.strip().startswith("-") or any(c.isspace() for c in img_val.strip()):
+                    errors.append("'docker.image' must be a valid non-empty image reference without spaces or leading '-'")
+                else:
+                    normalized["docker"] = {"image": img_val.strip()}
             else:
                 df_val = docker_cfg["dockerfile"]
                 if not isinstance(df_val, str) or not df_val.strip():
@@ -150,6 +162,7 @@ def validate_manifest_dict(
                     try:
                         df_parts = normalize_rel_parts(df_val, allow_root_dot=False)
                         df_norm = PurePosixPath(*df_parts).as_posix()
+                        normalized["docker"] = {"dockerfile": df_norm}
                         if file_exists is not None and not file_exists(df_norm):
                             errors.append(f"File declared in 'docker.dockerfile' does not exist: {df_val}")
                     except ValueError as exc:
@@ -169,6 +182,7 @@ def validate_manifest_dict(
             errors.append(f"'run_command' must be a non-empty string (<= {max_len} chars)")
 
     locked_norm: set[str] = set()
+    locked_normalized_list: list[str] = []
     locked = manifest.get("locked_test_files")
     if "locked_test_files" in manifest:
         if not isinstance(locked, list) or len(locked) < 1:
@@ -181,11 +195,15 @@ def validate_manifest_dict(
                 try:
                     parts = normalize_rel_parts(item, allow_root_dot=False)
                     norm = PurePosixPath(*parts).as_posix()
-                    locked_norm.add(norm)
+                    if norm not in locked_norm:
+                        locked_norm.add(norm)
+                        locked_normalized_list.append(norm)
                     if file_exists is not None and not file_exists(norm):
                         errors.append(f"File declared in 'locked_test_files' does not exist: {item}")
                 except ValueError as exc:
                     errors.append(f"Invalid path in 'locked_test_files': {exc}")
+            if locked_normalized_list:
+                normalized["locked_test_files"] = locked_normalized_list
 
     expected_outcome = manifest.get("expected_starter_outcome")
     if "expected_starter_outcome" in manifest and expected_outcome not in props["expected_starter_outcome"]["enum"]:
@@ -201,7 +219,6 @@ def validate_manifest_dict(
         ):
             errors.append(f"'timeout_sec' must be an integer between {to_rule['minimum']} and {to_rule['maximum']}")
 
-    normalized = dict(manifest)
     if "reference_solution_dir" in manifest:
         ref_val = manifest["reference_solution_dir"]
         if not isinstance(ref_val, str) or not ref_val.strip():

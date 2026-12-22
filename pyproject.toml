@@ -1,0 +1,3 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["example_assessment", ".openround_s3", ".worktrees", ".git"]
