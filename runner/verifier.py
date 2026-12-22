@@ -37,7 +37,7 @@ REQUIRED_MANIFEST_KEYS = frozenset(
         "timeout_sec",
     }
 )
-OPTIONAL_MANIFEST_KEYS = frozenset({"run_command"})
+OPTIONAL_MANIFEST_KEYS = frozenset({"run_command", "reference_solution_dir"})
 FORBIDDEN_DIR_NAMES = frozenset({".git"})
 FORBIDDEN_ENV_FILENAMES = frozenset(
     {
@@ -62,6 +62,9 @@ class VerificationChecks(TypedDict, total=False):
     expected_starter_outcome: str | None
     actual_starter_outcome: str | None
     tests_summary: str | None
+    reference_solution_checked: bool
+    reference_solution_passed: bool | None
+    reference_tests_summary: str | None
     locked_test_files: list[str]
     stripped_evaluator_files: list[str]
     candidate_bundle_uri: str | None
@@ -370,6 +373,30 @@ def _validate_safe_rel_file(workspace: Path, raw_path: Any, field_name: str) -> 
     return resolved, None
 
 
+def _validate_safe_rel_dir(workspace: Path, raw_path: Any, field_name: str) -> tuple[str | None, str | None]:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, f"'{field_name}' must be a non-empty relative directory path string"
+
+    try:
+        parts = _normalize_archive_relpath(raw_path, allow_root_dot=False)
+    except ValueError as exc:
+        return None, f"Invalid path in '{field_name}': {exc}"
+
+    assert parts is not None
+    root = workspace.resolve()
+    resolved = (root / Path(*parts)).resolve()
+    if not resolved.is_relative_to(root) or resolved == root:
+        return None, f"Directory in '{field_name}' must be a subdirectory inside workspace root: {raw_path}"
+    if resolved.is_symlink() or not resolved.is_dir():
+        return None, f"Directory declared in '{field_name}' does not exist: {raw_path}"
+
+    has_regular_file = any(p.is_file() and not p.is_symlink() for p in resolved.rglob("*"))
+    if not has_regular_file:
+        return None, f"Directory declared in '{field_name}' contains no files: {raw_path}"
+
+    return PurePosixPath(*parts).as_posix(), None
+
+
 def _run_manifest_gate(clean_dir: Path) -> tuple[dict[str, Any] | None, str | None, list[str]]:
     """Gate 2: Validate required root files and openround.json schema."""
     missing = [
@@ -475,6 +502,26 @@ def _run_manifest_gate(clean_dir: Path) -> tuple[dict[str, Any] | None, str | No
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not (10 <= timeout_sec <= 300):
             errors.append("'timeout_sec' must be an integer between 10 and 300")
 
+    if "reference_solution_dir" in manifest:
+        norm_ref_dir, ref_err = _validate_safe_rel_dir(clean_dir, manifest["reference_solution_dir"], "reference_solution_dir")
+        if ref_err:
+            errors.append(ref_err)
+        elif norm_ref_dir is not None and isinstance(locked, list):
+            locked_norm = {
+                PurePosixPath(Path(str(x)).as_posix()).as_posix()
+                for x in locked
+                if isinstance(x, str)
+            }
+            ref_root = clean_dir / norm_ref_dir
+            for item in ref_root.rglob("*"):
+                if item.is_file():
+                    rel_overlay = item.relative_to(ref_root).as_posix()
+                    if rel_overlay in locked_norm:
+                        errors.append(
+                            f"'reference_solution_dir' must not overwrite locked test file: {rel_overlay}"
+                        )
+            manifest["reference_solution_dir"] = norm_ref_dir
+
     if errors:
         return manifest, "INVALID_MANIFEST", errors
 
@@ -547,12 +594,17 @@ def _extract_tests_summary(output: str, exit_code: int) -> str:
     return f"exited with code {exit_code}"
 
 
-def _create_candidate_bundle(clean_dir: Path, output_path: Path) -> list[str]:
-    """Create candidate_bundle.tar.gz from clean_dir stripping evaluation.md."""
+def _create_candidate_bundle(
+    clean_dir: Path,
+    output_path: Path,
+    reference_solution_dir: str | None = None,
+) -> list[str]:
+    """Create candidate_bundle.tar.gz from clean_dir stripping evaluation.md and reference_solution_dir."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_bundle = output_path.parent / f".tmp-{uuid.uuid4().hex[:8]}-{output_path.name}"
     stripped: list[str] = []
     clean_root = clean_dir.resolve()
+    ref_norm = reference_solution_dir.strip("/") if reference_solution_dir else None
 
     try:
         with tarfile.open(tmp_bundle, mode="w:gz") as tf:
@@ -561,6 +613,11 @@ def _create_candidate_bundle(clean_dir: Path, output_path: Path) -> list[str]:
                 if rel_posix == "evaluation.md":
                     if "evaluation.md" not in stripped:
                         stripped.append("evaluation.md")
+                    continue
+                if ref_norm and (rel_posix == ref_norm or rel_posix.startswith(f"{ref_norm}/")):
+                    marker = f"{ref_norm}/"
+                    if marker not in stripped:
+                        stripped.append(marker)
                     continue
                 tf.add(item, arcname=rel_posix, recursive=False)
         os.replace(tmp_bundle, output_path)
@@ -572,6 +629,22 @@ def _create_candidate_bundle(clean_dir: Path, output_path: Path) -> list[str]:
                 pass
 
     return stripped
+
+
+def _apply_reference_solution_overlay(workspace: Path, ref_dir_rel: str) -> None:
+    """Copy files from ref_dir_rel onto workspace root and remove ref_dir_rel."""
+    ref_root = (workspace / ref_dir_rel).resolve()
+    ws_root = workspace.resolve()
+    for item in sorted(ref_root.rglob("*")):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(ref_root)
+        dest = (ws_root / rel).resolve()
+        if not dest.is_relative_to(ws_root):
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, dest)
+    shutil.rmtree(ref_root)
 
 
 def _docker_safe_tag(assessment_id: str | None, revision: int | None) -> str:
@@ -931,6 +1004,9 @@ def verify_archive(
         "expected_starter_outcome": None,
         "actual_starter_outcome": None,
         "tests_summary": None,
+        "reference_solution_checked": False,
+        "reference_solution_passed": None,
+        "reference_tests_summary": None,
         "locked_test_files": [],
         "stripped_evaluator_files": [],
     }
@@ -1018,6 +1094,10 @@ def verify_archive(
 
         # Copy clean workspace so test artifacts/chmod don't taint candidate_bundle.tar.gz.
         shutil.copytree(clean_dir, exec_dir)
+        if manifest.get("reference_solution_dir"):
+            starter_ref_dir = exec_dir / manifest["reference_solution_dir"]
+            if starter_ref_dir.exists():
+                shutil.rmtree(starter_ref_dir)
 
         try:
             if docker_mode == "docker":
@@ -1080,10 +1160,68 @@ def verify_archive(
 
         checks["test_execution_valid"] = True
 
-        # Package candidate_bundle.tar.gz next to archive.tar.gz with evaluation.md stripped.
+        # Package candidate_bundle.tar.gz next to archive.tar.gz stripping evaluation.md and reference_solution_dir.
+        ref_dir_rel: str | None = manifest.get("reference_solution_dir")
         bundle_path = archive_path.parent / "candidate_bundle.tar.gz"
-        stripped_files = _create_candidate_bundle(clean_dir, bundle_path)
+        stripped_files = _create_candidate_bundle(clean_dir, bundle_path, reference_solution_dir=ref_dir_rel)
         checks["stripped_evaluator_files"] = stripped_files
+
+        # Optional reference solution solvability proof (must pass 100% with locked tests intact).
+        if ref_dir_rel:
+            ref_exec_dir = tmp_root / "ref_exec"
+            shutil.copytree(clean_dir, ref_exec_dir)
+            _apply_reference_solution_overlay(ref_exec_dir, ref_dir_rel)
+            ref_checks: VerificationChecks = dict(checks)
+            try:
+                if docker_mode == "docker":
+                    ref_failure, ref_exit_code, ref_output = _execute_in_docker(
+                        exec_dir=ref_exec_dir,
+                        manifest=manifest,
+                        assessment_id=assessment_id,
+                        revision=revision,
+                        checks=ref_checks,
+                        title=title,
+                    )
+                else:
+                    ref_failure, ref_exit_code, ref_output = _execute_local(
+                        exec_dir=ref_exec_dir,
+                        manifest=manifest,
+                        checks=ref_checks,
+                        title=title,
+                    )
+            finally:
+                _make_tree_writable(ref_exec_dir)
+
+            checks["reference_solution_checked"] = True
+            if ref_failure is not None:
+                checks["reference_solution_passed"] = False
+                ref_failure["checks"] = checks
+                return ref_failure
+
+            assert ref_exit_code is not None
+            ref_logs_tail = _tail_logs(ref_output)
+            checks["reference_tests_summary"] = _extract_tests_summary(ref_output, ref_exit_code)
+            if _is_command_not_found(ref_exit_code, ref_output):
+                checks["reference_solution_passed"] = False
+                return _make_failure(
+                    failed_gate="TEST_GATE",
+                    error_code="TEST_RUNNER_NOT_FOUND",
+                    errors=[f"test_command runner executable not found for reference solution (exit {ref_exit_code})"],
+                    checks=checks,
+                    title=title,
+                    logs_tail=ref_logs_tail,
+                )
+            if ref_exit_code != 0:
+                checks["reference_solution_passed"] = False
+                return _make_failure(
+                    failed_gate="TEST_GATE",
+                    error_code="REFERENCE_SOLUTION_FAILED",
+                    errors=[f"Reference solution failed test_command with exit code {ref_exit_code}"],
+                    checks=checks,
+                    title=title,
+                    logs_tail=ref_logs_tail,
+                )
+            checks["reference_solution_passed"] = True
 
         storage_root = resolved_storage.resolve()
         resolved_bundle = bundle_path.resolve()

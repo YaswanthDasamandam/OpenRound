@@ -97,6 +97,11 @@ MANIFEST_SCHEMA: dict[str, Any] = {
             "items": {"type": "string", "minLength": 1},
         },
         "expected_starter_outcome": {"type": "string", "enum": ["fail", "pass"]},
+        "reference_solution_dir": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional relative folder containing working reference solution files to verify solvability (0% -> 100%). Stripped from candidate bundle.",
+        },
         "timeout_sec": {"type": "integer", "minimum": 10, "maximum": 300},
     },
 }

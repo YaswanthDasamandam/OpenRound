@@ -73,6 +73,11 @@ Every assessment folder contains `openround.json`, `README.md`, and `evaluation.
       "items": { "type": "string", "minLength": 1 }
     },
     "expected_starter_outcome": { "type": "string", "enum": ["fail", "pass"] },
+    "reference_solution_dir": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional relative folder containing reference solution files to prove solvability; stripped from candidate bundle."
+    },
     "timeout_sec": { "type": "integer", "minimum": 10, "maximum": 300 }
   }
 }
@@ -176,8 +181,11 @@ Polled until `status` is `"verified"` or `"failed"`.
       "expected_starter_outcome": "fail",
       "actual_starter_outcome": "fail",
       "tests_summary": "1 passed, 4 failed in 1.18s",
+      "reference_solution_checked": true,
+      "reference_solution_passed": true,
+      "reference_tests_summary": "5 passed in 1.12s",
       "locked_test_files": ["tests/test_idempotency.py"],
-      "stripped_evaluator_files": ["evaluation.md"]
+      "stripped_evaluator_files": ["evaluation.md", "solution/"]
     },
     "preview_url": "https://app.openround.ai/assessments/asmt_8812/preview",
     "dashboard_lock_url": "https://app.openround.ai/assessments/asmt_8812"
@@ -219,4 +227,5 @@ Polled until `status` is `"verified"` or `"failed"`.
    - Runs `setup_command` (must exit `0`).
    - Marks `locked_test_files` read-only (`eval` UID, `chmod 444`).
    - Runs `test_command` as `candidate` UID and verifies exit code matches `expected_starter_outcome` (`fail` or `pass`) without timing out.
-   - Strips `evaluation.md` from the packaged candidate workspace and saves the verified result.
+   - Strips `evaluation.md` (and `reference_solution_dir` if present) from the packaged candidate workspace (`candidate_bundle.tar.gz`).
+   - If `reference_solution_dir` is set, overlays it onto a clean workspace copy with `locked_test_files` still locked and verifies `test_command` exits `0` (`REFERENCE_SOLUTION_FAILED` otherwise).

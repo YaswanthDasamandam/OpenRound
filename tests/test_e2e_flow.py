@@ -293,6 +293,113 @@ class TestOpenRoundE2E(unittest.TestCase):
         locked_err = json.loads(locked_push[0]["result"]["content"][0]["text"])
         self.assertEqual(locked_err["error"]["code"], "ASSESSMENT_LOCKED")
 
+    def test_reference_solution_proves_solvability_and_strips_solution(self) -> None:
+        asmt_dir = self.tmp_path / "calc_with_solution"
+        _write_sample_assessment(asmt_dir)
+        manifest = json.loads((asmt_dir / "openround.json").read_text(encoding="utf-8"))
+        manifest["reference_solution_dir"] = "solution"
+        (asmt_dir / "openround.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        # Start with a buggy reference solution -> verification must fail with REFERENCE_SOLUTION_FAILED
+        (asmt_dir / "solution" / "app").mkdir(parents=True, exist_ok=True)
+        (asmt_dir / "solution" / "app" / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+
+        push1 = self._call_mcp_session(
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "push_assessment_folder", "arguments": {"folder_path": str(asmt_dir)}},
+                }
+            ]
+        )
+        asmt_id = json.loads(push1[0]["result"]["content"][0]["text"])["assessment_id"]
+        self._call_mcp_session(
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "verify_assessment", "arguments": {"assessment_id": asmt_id}},
+                }
+            ]
+        )
+
+        status_payload = {}
+        for _ in range(40):
+            res = self._call_mcp_session(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "get_assessment_status", "arguments": {"assessment_id": asmt_id}},
+                    }
+                ]
+            )
+            status_payload = json.loads(res[0]["result"]["content"][0]["text"])
+            if status_payload["status"] in ("verified", "failed"):
+                break
+            time.sleep(0.15)
+        self.assertEqual(status_payload["status"], "failed")
+        self.assertEqual(status_payload["error_code"], "REFERENCE_SOLUTION_FAILED")
+
+        # Fix reference solution -> starter fails, reference passes, solution/ stripped from candidate_bundle
+        (asmt_dir / "solution" / "app" / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+            encoding="utf-8",
+        )
+        self._call_mcp_session(
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "push_assessment_folder",
+                        "arguments": {"folder_path": str(asmt_dir), "assessment_id": asmt_id},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "verify_assessment", "arguments": {"assessment_id": asmt_id}},
+                },
+            ]
+        )
+
+        for _ in range(40):
+            res = self._call_mcp_session(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {"name": "get_assessment_status", "arguments": {"assessment_id": asmt_id}},
+                    }
+                ]
+            )
+            status_payload = json.loads(res[0]["result"]["content"][0]["text"])
+            if status_payload["status"] in ("verified", "failed"):
+                break
+            time.sleep(0.15)
+
+        self.assertEqual(status_payload["status"], "verified")
+        self.assertTrue(status_payload["checks"]["reference_solution_checked"])
+        self.assertTrue(status_payload["checks"]["reference_solution_passed"])
+        self.assertIn("solution/", status_payload["checks"]["stripped_evaluator_files"])
+
+        bundle = self.storage_dir / asmt_id / "rev_2" / "candidate_bundle.tar.gz"
+        with tarfile.open(bundle, "r:gz") as tf:
+            names = tf.getnames()
+            self.assertNotIn("evaluation.md", names)
+            self.assertFalse(any(n == "solution" or n.startswith("solution/") for n in names))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
