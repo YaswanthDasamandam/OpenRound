@@ -344,6 +344,9 @@ def create_server(host: str | None = None, port: int | None = None) -> OpenRound
 def run_server() -> None:
     """Start the OpenRound Control Plane HTTP server and optional embedded runner."""
     server = create_server()
+    ttl_days = int(os.environ.get("OPENROUND_TTL_DAYS", "14"))
+    if ttl_days > 0:
+        SERVICE.cleanup_expired_artifacts(retention_days=ttl_days)
     _maybe_start_embedded_runner()
     host, port = server.server_address[:2]
     print(f"OpenRound server listening on http://{host}:{port}", flush=True)

@@ -449,6 +449,42 @@ class TestOpenRoundE2E(unittest.TestCase):
         self.assertEqual(res["status"], "failed")
         self.assertEqual(res["error_code"], "FORBIDDEN_FILE_PRESENT")
 
+    def test_ttl_cleanup_preserves_locked_and_purges_stale_drafts(self) -> None:
+        from openround_core.store import get_conn
+        from server.service import AssessmentService
+
+        svc = AssessmentService()
+        asmt_dir = self.tmp_path / "ttl_sample"
+        _write_sample_assessment(asmt_dir)
+        pkg = package_folder(str(asmt_dir))
+
+        stale = svc.init_upload(
+            sha256=pkg.sha256,
+            size_bytes=pkg.compressed_size_bytes,
+            files_count=pkg.files_count,
+            base_url=self.api_url,
+        )
+        svc.store_upload_bytes(stale["upload_id"], pkg.archive_bytes)
+        svc.complete_upload(stale["upload_id"])
+        stale_folder = self.storage_dir / stale["assessment_id"] / "uploads" / stale["upload_id"]
+        self.assertTrue(stale_folder.exists())
+
+        conn = get_conn()
+        try:
+            old_ts = "2020-01-01T00:00:00Z"
+            conn.execute("UPDATE assessment_uploads SET created_at = ? WHERE upload_id = ?", (old_ts, stale["upload_id"]))
+            conn.execute("UPDATE assessments SET updated_at = ? WHERE assessment_id = ?", (old_ts, stale["assessment_id"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+        summary = svc.cleanup_expired_artifacts(retention_days=14)
+        self.assertEqual(summary["deleted_uploads"], 1)
+        self.assertEqual(summary["archived_assessments"], 1)
+        self.assertFalse(stale_folder.exists())
+        status = svc.get_status_payload(stale["assessment_id"], self.api_url)
+        self.assertEqual(status["status"], "archived")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -6,9 +6,11 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import uuid
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -554,3 +556,73 @@ class AssessmentService:
         self.complete_upload(init_res["upload_id"])
         self.enqueue_verification(aid, base_url)
         return aid
+
+    def cleanup_expired_artifacts(self, retention_days: int = 14) -> dict[str, int]:
+        """Delete unreferenced upload archives older than retention_days and archive stale drafts."""
+        cutoff_iso = (
+            (datetime.now(timezone.utc) - timedelta(days=retention_days))
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        deleted_uploads = 0
+        archived_assessments = 0
+        conn = get_conn()
+        try:
+            stale_uploads = conn.execute(
+                """
+                SELECT u.upload_id, u.assessment_id, u.s3_archive_uri
+                FROM assessment_uploads u
+                JOIN assessments a ON a.assessment_id = u.assessment_id
+                WHERE u.created_at < ?
+                  AND a.status != 'locked_published'
+                  AND (a.locked_upload_id IS NULL OR a.locked_upload_id != u.upload_id)
+                  AND u.upload_id NOT IN (
+                      SELECT upload_id FROM assessment_verifications
+                      WHERE status IN ('queued', 'verifying')
+                  )
+                """,
+                (cutoff_iso,),
+            ).fetchall()
+
+            for row in stale_uploads:
+                try:
+                    archive_path = resolve_s3_uri(row["s3_archive_uri"])
+                    if archive_path.parent.is_dir():
+                        shutil.rmtree(archive_path.parent, ignore_errors=True)
+                except ValueError:
+                    pass
+                conn.execute(
+                    "DELETE FROM assessment_verifications WHERE upload_id = ?",
+                    (row["upload_id"],),
+                )
+                conn.execute(
+                    "DELETE FROM assessment_uploads WHERE upload_id = ?",
+                    (row["upload_id"],),
+                )
+                deleted_uploads += 1
+
+            stale_drafts = conn.execute(
+                """
+                SELECT assessment_id FROM assessments
+                WHERE status IN ('draft', 'failed')
+                  AND updated_at < ?
+                  AND assessment_id NOT IN (SELECT DISTINCT assessment_id FROM assessment_uploads)
+                """,
+                (cutoff_iso,),
+            ).fetchall()
+            now = utc_now_iso()
+            for row in stale_drafts:
+                conn.execute(
+                    "UPDATE assessments SET status = 'archived', updated_at = ? WHERE assessment_id = ?",
+                    (now, row["assessment_id"]),
+                )
+                archived_assessments += 1
+
+            conn.commit()
+            return {
+                "deleted_uploads": deleted_uploads,
+                "archived_assessments": archived_assessments,
+            }
+        finally:
+            conn.close()
