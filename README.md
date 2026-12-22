@@ -1,7 +1,8 @@
 # OpenRound Custom Assessment MCP & Runner
 
 Local-first MVP implementing OpenRound's MCP-driven assessment creation pipeline:
-- **Control Plane + Web Dashboard (`server/`)** — REST API, SQLite lifecycle store (`assessments`, `assessment_uploads`, `assessment_verifications`), `.openround_s3/` local object storage, and HTML dashboard + `.zip` upload UI.
+- **Shared Core (`openround_core/`)** — Canonical spec contracts, SQLite schema/store, domain models (`Assessment`, `AssessmentUpload`, `VerificationJob`), and role-segregated repository (`AssessmentRepository`, `VerificationQueueRepository`).
+- **Control Plane + Web Dashboard (`server/`)** — REST API, `AssessmentService`, `.openround_s3/` local object storage, and HTML dashboard + `.zip` upload UI.
 - **Dedicated Runner (`runner/`)** — Pulls uploaded archives from `.openround_s3/` into isolated temp workspaces and runs Gates 1–4 (Hygiene → Manifest → Setup/Docker → Locked Tests).
 - **Local STDIO MCP Server (`mcp_server/`)** — Exposes `get_assessment_spec`, `push_assessment_folder`, `verify_assessment`, and `get_assessment_status` over JSON-RPC 2.0 STDIO.
 
@@ -31,7 +32,7 @@ Add this to your Cursor / Claude Code / Antigravity `mcp_config.json` (leave `OP
       "command": "python",
       "args": [
         "-u",
-        "c:/Users/dysai/MyProjects/OpenRound/mcp_server/server.py"
+        "<path-to-OpenRound>/mcp_server/server.py"
       ],
       "env": {
         "OPENROUND_API_URL": "http://127.0.0.1:8787",
@@ -42,7 +43,8 @@ Add this to your Cursor / Claude Code / Antigravity `mcp_config.json` (leave `OP
 }
 ```
 
-### 3. Run End-to-End Integration Tests
+### 3. Run Unit & End-to-End Tests
+Run with the local sandbox runner (`OPENROUND_RUNNER_MODE=local`, no Docker daemon required):
 ```powershell
-python tests/test_e2e_flow.py
+$env:OPENROUND_RUNNER_MODE="local"; python -m unittest discover -s tests -v
 ```
