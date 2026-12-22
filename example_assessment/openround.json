@@ -1,0 +1,24 @@
+{
+  "title": "Idempotent Payment Processing API",
+  "difficulty": "medium",
+  "time_limit_minutes": 90,
+  "tags": [
+    "python",
+    "fastapi",
+    "backend",
+    "idempotency",
+    "concurrency",
+    "sqlite"
+  ],
+  "docker": {
+    "image": "python:3.11-slim"
+  },
+  "setup_command": "pip install -r requirements.txt",
+  "run_command": "uvicorn app.main:app --host 0.0.0.0 --port 8000",
+  "test_command": "pytest -v tests/test_idempotency.py",
+  "locked_test_files": [
+    "tests/test_idempotency.py"
+  ],
+  "expected_starter_outcome": "fail",
+  "timeout_sec": 120
+}
