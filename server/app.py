@@ -983,11 +983,19 @@ class OpenRoundHandler(BaseHTTPRequestHandler):
             """
 
         logs_tail = status_payload.get("logs_tail")
-        logs_html = (
-            f"<h3>Logs Tail</h3><pre>{html.escape(str(logs_tail))}</pre>"
-            if logs_tail
-            else ""
-        )
+        if not logs_tail:
+            logs_html = ""
+        elif status in ("verified", "locked_published"):
+            logs_html = (
+                "<details style='margin-top:12px;'>"
+                "<summary style='cursor:pointer;color:#475569;font-weight:600;'>"
+                "View raw starter test logs (optional)"
+                "</summary>"
+                f"<pre>{html.escape(str(logs_tail))}</pre>"
+                "</details>"
+            )
+        else:
+            logs_html = f"<h3>Logs Tail</h3><pre>{html.escape(str(logs_tail))}</pre>"
 
         auto_refresh = (
             "<script>setTimeout(function(){ window.location.reload(); }, 2500);</script>"
