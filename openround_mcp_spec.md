@@ -59,6 +59,10 @@ Every assessment folder contains `openround.json`, `README.md`, and `evaluation.
       "type": "object",
       "additionalProperties": false,
       "description": "Specify either a prebuilt image name OR a relative Dockerfile path inside the folder.",
+      "oneOf": [
+        { "required": ["image"] },
+        { "required": ["dockerfile"] }
+      ],
       "properties": {
         "image": { "type": "string", "minLength": 1 },
         "dockerfile": { "type": "string", "minLength": 1 }
@@ -103,9 +107,15 @@ Before packaging, `push_assessment_folder` automatically strips:
 **Auth:** `Authorization: Bearer <OPENROUND_API_TOKEN>`  
 **Setup:** Local STDIO MCP (`npx -y @openround/mcp`) reads `folder_path`, computes `sha256`, uploads directly to S3 via presigned URL (`upload_id`), and calls the Control Plane API.
 
+### Agent Authoring Context & Scoping Rule (`initialize.instructions` + `get_assessment_spec`)
+When `initialize` or `get_assessment_spec` returns, the external IDE agent follows a **gap-only scoping rule**:
+1. **Infer repo mechanics automatically** (`docker`, `setup_command`, `test_command`, `run_command`, `locked_test_files`, `tags`) by inspecting the local folder—do not ask the user for these.
+2. **Ask only for missing intent context** (for example: *"What complexity/difficulty (`easy`/`medium`/`hard`) do you want for this assessment?"*, specific focus areas, or whether to include `reference_solution_dir`). If the user already supplied those details or asked for defaults, proceed directly to building and pushing.
+3. **Default difficulty calibration:** `easy` = `45 min`, `medium` = `90 min`, `hard` = `150 min`.
+
 ### Tool 1: `get_assessment_spec`
 - **Input:** `{}`
-- **Output:** Returns `required_files` (`["openround.json", "README.md", "evaluation.md"]`), `limits`, the `manifest_schema` above, and `readme_markdown` / `evaluation_markdown` starter templates.
+- **Output:** Returns `required_files` (`["openround.json", "README.md", "evaluation.md"]`), `limits`, `authoring_guidelines`, `difficulty_calibration`, the `manifest_schema` above, and `readme_markdown` / `evaluation_markdown` starter templates.
 
 ### Tool 2: `push_assessment_folder`
 Packages the local filtered folder, checks `sha256` against the current revision of `assessment_id` (to skip duplicate no-op pushes), creates `upload_id`, streams `.tar.gz` to **S3**, and commits `revision = N + 1`.
@@ -158,7 +168,7 @@ Enqueues verification on the **Dedicated Runner Server** (superseding any older 
     "verification_id": "ver_904",
     "revision": 2,
     "status": "verifying",
-    "poll_interval_sec": 3
+    "poll_interval_sec": 2
   }
   ```
 
@@ -188,7 +198,7 @@ Polled until `status` is `"verified"` or `"failed"`.
       "stripped_evaluator_files": ["evaluation.md", "solution/"]
     },
     "preview_url": "https://app.openround.ai/assessments/asmt_8812/preview",
-    "dashboard_lock_url": "https://app.openround.ai/assessments/asmt_8812"
+    "dashboard_lock_url": "https://app.openround.ai/assessments/asmt_8812/preview"
   }
   ```
 - **Output (`failed`):**

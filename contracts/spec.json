@@ -1,0 +1,181 @@
+{
+  "required_files": [
+    "openround.json",
+    "README.md",
+    "evaluation.md"
+  ],
+  "limits": {
+    "max_compressed_size_mb": 50,
+    "max_compressed_size_bytes": 52428800,
+    "max_files": 5000,
+    "max_single_file_mb": 5,
+    "max_single_file_bytes": 5242880,
+    "max_timeout_sec": 300
+  },
+  "ignored_directories": [
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    "target",
+    ".next",
+    ".turbo",
+    "coverage"
+  ],
+  "ignored_secret_files": [
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.production",
+    ".env.test",
+    "id_rsa",
+    "id_ed25519"
+  ],
+  "ignored_secret_suffixes": [
+    ".pem",
+    ".key"
+  ],
+  "ignored_secret_patterns": [
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.production",
+    ".env.test",
+    "*.pem",
+    "*.key",
+    "id_rsa",
+    "id_ed25519"
+  ],
+  "difficulty_calibration": {
+    "easy": {
+      "default_time_limit_minutes": 45,
+      "scope_guidance": "1-2 focused functions or bug fixes with clear unit tests."
+    },
+    "medium": {
+      "default_time_limit_minutes": 90,
+      "scope_guidance": "Multi-file feature or concurrency/API problem with edge-case tests."
+    },
+    "hard": {
+      "default_time_limit_minutes": 150,
+      "scope_guidance": "System design, performance, fault-tolerance, or multi-component problem."
+    }
+  },
+  "authoring_guidelines": {
+    "rule": "Ask the user ONLY for missing intent fields before generating files. Never re-ask details already given in the user prompt or inferable from the repository.",
+    "infer_from_repo": [
+      "docker",
+      "setup_command",
+      "test_command",
+      "run_command",
+      "locked_test_files",
+      "tags"
+    ],
+    "ask_only_if_missing": [
+      "difficulty (complexity: easy, medium, or hard)",
+      "target focus or problem requirements when starting from an open-ended idea",
+      "whether to include a reference_solution_dir for 0% -> 100% solvability verification"
+    ]
+  },
+  "manifest_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "OpenRoundAssessmentManifest",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "title",
+      "difficulty",
+      "time_limit_minutes",
+      "tags",
+      "docker",
+      "setup_command",
+      "test_command",
+      "locked_test_files",
+      "expected_starter_outcome",
+      "timeout_sec"
+    ],
+    "properties": {
+      "title": {
+        "type": "string",
+        "minLength": 5,
+        "maxLength": 120
+      },
+      "difficulty": {
+        "type": "string",
+        "enum": ["easy", "medium", "hard"]
+      },
+      "time_limit_minutes": {
+        "type": "integer",
+        "minimum": 15,
+        "maximum": 240
+      },
+      "tags": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        }
+      },
+      "docker": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Specify either a prebuilt image name OR a relative Dockerfile path inside the folder.",
+        "oneOf": [
+          { "required": ["image"] },
+          { "required": ["dockerfile"] }
+        ],
+        "properties": {
+          "image": { "type": "string", "minLength": 1 },
+          "dockerfile": { "type": "string", "minLength": 1 }
+        }
+      },
+      "setup_command": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "run_command": {
+        "type": "string",
+        "maxLength": 500
+      },
+      "test_command": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "locked_test_files": {
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "string", "minLength": 1 }
+      },
+      "expected_starter_outcome": {
+        "type": "string",
+        "enum": ["fail", "pass"]
+      },
+      "reference_solution_dir": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Optional relative folder containing working reference solution files to verify solvability (0% -> 100%). Stripped from candidate bundle."
+      },
+      "timeout_sec": {
+        "type": "integer",
+        "minimum": 10,
+        "maximum": 300
+      }
+    }
+  },
+  "templates": {
+    "readme_markdown": "# Assessment Title\n\n## Overview\nDescribe the problem domain, existing codebase, and what the candidate needs to implement or fix.\n\n## Getting Started\n```bash\n# Setup dependencies\n<setup_command>\n\n# Run the test suite\n<test_command>\n```\n\n## Requirements\n- Requirement 1\n- Requirement 2\n\n## Constraints\n- Do not modify files listed in `locked_test_files`.\n- Keep changes clean, tested, and well-structured.\n",
+    "evaluation_markdown": "# Evaluator Guide (Internal Only — Stripped from Candidate Workspace)\n\n## Problem Intent\nExplain what this assessment evaluates (e.g., concurrency, API design, bug diagnosis, edge-case handling).\n\n## Reference Solution Approach\n1. Key files to modify and why.\n2. Expected edge cases candidates should handle.\n\n## Grading Rubric\n- **Correctness (60%):** All locked tests pass without modifying locked test files.\n- **Edge Cases & Resilience (25%):** Handles invalid inputs, retries, or boundary conditions cleanly.\n- **Code Quality (15%):** Clear structure, error handling, and maintainability.\n"
+  }
+}

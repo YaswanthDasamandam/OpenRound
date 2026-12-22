@@ -17,12 +17,19 @@ else:
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "openround-mcp", "version": "0.1.0"}
 
+AUTHORING_INSTRUCTIONS = (
+    "When creating or updating an OpenRound assessment: "
+    "(1) Call get_assessment_spec first. "
+    "(2) Inspect the user's prompt and local repository to infer mechanics (docker, setup_command, test_command, run_command, tags, locked_test_files). "
+    "(3) ONLY ask the user concise, batched clarifying questions for missing intent details—such as target complexity/difficulty (easy/medium/hard), specific problem focus, or whether to include a reference_solution_dir. If the user already specified those or requested defaults, do NOT ask again; build the folder, push via push_assessment_folder, run verify_assessment, and poll get_assessment_status until verified or failed."
+)
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_assessment_spec",
         "description": (
-            "Return required files, limits, openround.json manifest schema, "
-            "and starter README/evaluation markdown templates."
+            "Return required files, limits, authoring_guidelines (when to clarify missing user context like complexity), "
+            "difficulty_calibration defaults, openround.json manifest schema, and README/evaluation markdown templates."
         ),
         "inputSchema": {
             "type": "object",
@@ -80,17 +87,10 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def _jsonrpc_result(request_id: Any, result: Any) -> dict[str, Any]:
-    """Build a JSON-RPC 2.0 success response."""
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
-def _jsonrpc_error(
-    request_id: Any,
-    code: int,
-    message: str,
-    data: Any = None,
-) -> dict[str, Any]:
-    """Build a JSON-RPC 2.0 error response."""
+def _jsonrpc_error(request_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
     err: dict[str, Any] = {"code": code, "message": message}
     if data is not None:
         err["data"] = data
@@ -98,7 +98,7 @@ def _jsonrpc_error(
 
 
 class MCPServer:
-    """Minimal STDIO JSON-RPC 2.0 MCP server for OpenRound."""
+    """Line-delimited JSON-RPC 2.0 MCP server over stdin/stdout."""
 
     def __init__(
         self,
@@ -113,95 +113,51 @@ class MCPServer:
         self.stderr = stderr if stderr is not None else sys.stderr
 
     def _log(self, message: str) -> None:
-        """Write diagnostic logs strictly to stderr (never stdout)."""
         self.stderr.write(f"[openround-mcp] {message}\n")
         self.stderr.flush()
 
-    def _write_response(self, payload: dict[str, Any]) -> None:
-        """Write a single-line JSON-RPC response to stdout and flush immediately."""
-        self.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    def _write_message(self, payload: dict[str, Any]) -> None:
+        self.stdout.write(json.dumps(payload) + "\n")
         self.stdout.flush()
 
     def _dispatch_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Execute one of the 4 MCP tools via OpenRoundClient."""
         if name == "get_assessment_spec":
             if arguments:
-                return {
-                    "error": {
-                        "code": "INVALID_PARAMS",
-                        "message": "get_assessment_spec takes no arguments.",
-                    }
-                }
+                return {"error": {"code": "INVALID_PARAMS", "message": "get_assessment_spec takes no arguments."}}
             return self.client.get_spec()
 
         if name == "push_assessment_folder":
             folder_path = arguments.get("folder_path")
-            assessment_id = arguments.get("assessment_id")
             if not isinstance(folder_path, str) or not folder_path.strip():
-                return {
-                    "error": {
-                        "code": "INVALID_PARAMS",
-                        "message": "'folder_path' must be a non-empty string.",
-                    }
-                }
-            if assessment_id is not None and not isinstance(assessment_id, str):
-                return {
-                    "error": {
-                        "code": "INVALID_PARAMS",
-                        "message": "'assessment_id' must be a string when provided.",
-                    }
-                }
+                return {"error": {"code": "INVALID_PARAMS", "message": "'folder_path' must be a non-empty string."}}
+            assessment_id = arguments.get("assessment_id")
+            if assessment_id is not None and (not isinstance(assessment_id, str) or not assessment_id.strip()):
+                return {"error": {"code": "INVALID_PARAMS", "message": "'assessment_id' must be a non-empty string when provided."}}
             extra = set(arguments) - {"folder_path", "assessment_id"}
             if extra:
-                return {
-                    "error": {
-                        "code": "INVALID_PARAMS",
-                        "message": f"Unexpected arguments: {', '.join(sorted(extra))}",
-                    }
-                }
+                return {"error": {"code": "INVALID_PARAMS", "message": f"Unexpected arguments: {', '.join(sorted(extra))}"}}
             return self.client.push_folder(folder_path=folder_path, assessment_id=assessment_id)
 
         if name in ("verify_assessment", "get_assessment_status"):
-            assessment_id = arguments.get("assessment_id")
-            if not isinstance(assessment_id, str) or not assessment_id.strip():
-                return {
-                    "error": {
-                        "code": "INVALID_PARAMS",
-                        "message": "'assessment_id' must be a non-empty string.",
-                    }
-                }
             extra = set(arguments) - {"assessment_id"}
             if extra:
-                return {
-                    "error": {
-                        "code": "INVALID_PARAMS",
-                        "message": f"Unexpected arguments: {', '.join(sorted(extra))}",
-                    }
-                }
+                return {"error": {"code": "INVALID_PARAMS", "message": f"Unexpected arguments: {', '.join(sorted(extra))}"}}
+            assessment_id = str(arguments.get("assessment_id") or "")
             if name == "verify_assessment":
                 return self.client.verify_assessment(assessment_id=assessment_id)
             return self.client.get_assessment_status(assessment_id=assessment_id)
 
-        return {
-            "error": {
-                "code": "UNKNOWN_TOOL",
-                "message": f"Unknown tool: {name}",
-            }
-        }
+        return {"error": {"code": "UNKNOWN_TOOL", "message": f"Unknown tool: {name}"}}
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
-        """Process a parsed JSON-RPC message and return a response dict or None."""
         if not isinstance(msg, dict):
             return _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object.")
 
         request_id = msg.get("id")
         method = msg.get("method")
         if not isinstance(method, str) or not method:
-            if request_id is None:
-                return None
-            return _jsonrpc_error(request_id, -32600, "Invalid Request: missing method.")
+            return None if request_id is None else _jsonrpc_error(request_id, -32600, "Invalid Request: missing method.")
 
-        # JSON-RPC notifications (no id, or notifications/*) do not receive responses.
         if method.startswith("notifications/") or "id" not in msg or request_id is None:
             return None
 
@@ -218,6 +174,7 @@ class MCPServer:
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
                     "serverInfo": SERVER_INFO,
+                    "instructions": AUTHORING_INSTRUCTIONS,
                 },
             )
 
@@ -235,33 +192,27 @@ class MCPServer:
             if arguments is None:
                 arguments = {}
             if not isinstance(arguments, dict):
-                return _jsonrpc_error(
-                    request_id, -32602, "Invalid params: 'arguments' must be a JSON object."
-                )
+                return _jsonrpc_error(request_id, -32602, "Invalid params: 'arguments' must be a JSON object.")
 
             try:
                 res = self._dispatch_tool(tool_name, arguments)
             except Exception as exc:  # noqa: BLE001
                 self._log(f"Unhandled error in tool {tool_name}: {exc}")
-                res = {
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": str(exc),
-                    }
-                }
+                res = {"error": {"code": "INTERNAL_ERROR", "message": f"Unexpected MCP server error: {exc}"}}
 
+            is_error = isinstance(res, dict) and "error" in res
             return _jsonrpc_result(
                 request_id,
                 {
                     "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                    "isError": "error" in res,
+                    "isError": is_error,
                 },
             )
 
         return _jsonrpc_error(request_id, -32601, f"Method not found: {method}")
 
     def run(self) -> None:
-        """Read JSON-RPC lines from stdin until EOF."""
+        self._log("STDIO MCP server started.")
         for raw_line in self.stdin:
             line = raw_line.strip()
             if not line:
@@ -269,17 +220,14 @@ class MCPServer:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError as exc:
-                self._log(f"JSON parse error: {exc}")
-                self._write_response(_jsonrpc_error(None, -32700, f"Parse error: {exc}"))
+                self._write_message(_jsonrpc_error(None, -32700, f"Parse error: {exc}"))
                 continue
-
             response = self.handle_message(msg)
             if response is not None:
-                self._write_response(response)
+                self._write_message(response)
 
 
 def main() -> None:
-    """Entrypoint for the OpenRound STDIO MCP server."""
     MCPServer().run()
 
 

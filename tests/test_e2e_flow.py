@@ -400,6 +400,37 @@ class TestOpenRoundE2E(unittest.TestCase):
             self.assertNotIn("evaluation.md", names)
             self.assertFalse(any(n == "solution" or n.startswith("solution/") for n in names))
 
+    def test_mcp_instructions_and_shared_contract_hygiene(self) -> None:
+        init_res = self._call_mcp_session(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_assessment_spec", "arguments": {}}},
+            ]
+        )
+        self.assertIn("instructions", init_res[0]["result"])
+        self.assertIn("complexity", init_res[0]["result"]["instructions"])
+        spec_payload = json.loads(init_res[1]["result"]["content"][0]["text"])
+        self.assertIn("authoring_guidelines", spec_payload)
+        self.assertIn("difficulty_calibration", spec_payload)
+
+        # Verify Gate 1 rejects secret keys uploaded directly via web_zip (bypassing MCP packager)
+        import io
+        import zipfile
+        from runner.verifier import verify_archive
+
+        zip_path = self.storage_dir / "direct_secret.zip"
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("id_rsa", "PRIVATE KEY")
+            zf.writestr("README.md", "# Test")
+            zf.writestr("evaluation.md", "# Eval")
+        zip_path.write_bytes(buf.getvalue())
+
+        res = verify_archive(str(zip_path), storage_dir=self.storage_dir, runner_mode="local")
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["error_code"], "FORBIDDEN_FILE_PRESENT")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

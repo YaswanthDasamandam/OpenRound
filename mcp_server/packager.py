@@ -7,47 +7,32 @@ import gzip
 import hashlib
 import io
 import json
-import os
+import sys
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 
-MAX_ARCHIVE_BYTES = 50 * 1024 * 1024  # 52,428,800 bytes
-MAX_FILE_BYTES = 5 * 1024 * 1024      # 5,242,880 bytes
-MAX_FILE_COUNT = 5000
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-REQUIRED_FILES = ("openround.json", "README.md", "evaluation.md")
+from openround_core.contracts import (
+    IGNORED_DIRECTORIES,
+    IGNORED_SECRET_FILES,
+    IGNORED_SECRET_SUFFIXES,
+    LIMITS,
+    REQUIRED_FILES as _CONTRACT_REQUIRED_FILES,
+    validate_manifest_dict,
+)
 
-IGNORED_DIRS = frozenset({
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    "dist",
-    "build",
-    "target",
-    ".next",
-    ".turbo",
-    "coverage",
-})
+MAX_ARCHIVE_BYTES = LIMITS["max_compressed_size_bytes"]
+MAX_FILE_BYTES = LIMITS["max_single_file_bytes"]
+MAX_FILE_COUNT = LIMITS["max_files"]
 
-IGNORED_FILES = frozenset({
-    ".env",
-    ".env.local",
-    ".env.development",
-    ".env.production",
-    ".env.test",
-    "id_rsa",
-    "id_ed25519",
-})
-
-IGNORED_SUFFIXES = frozenset({".pem", ".key"})
+REQUIRED_FILES = tuple(_CONTRACT_REQUIRED_FILES)
+IGNORED_DIRS = frozenset(IGNORED_DIRECTORIES)
+IGNORED_FILES = frozenset(IGNORED_SECRET_FILES)
+IGNORED_SUFFIXES = frozenset(IGNORED_SECRET_SUFFIXES)
 
 
 class PackageError(Exception):
@@ -65,7 +50,6 @@ class PackageError(Exception):
         self.details = details or {}
 
     def to_error_dict(self) -> dict:
-        """Return a JSON-serializable error payload."""
         error: dict = {"code": self.code, "message": self.message}
         if self.details:
             error["details"] = self.details
@@ -85,8 +69,6 @@ class PackageResult:
 
 @dataclass(frozen=True)
 class _IgnoreRule:
-    """A parsed .gitignore / .openroundignore glob rule."""
-
     pattern: str
     dir_only: bool
     anchored: bool
@@ -94,7 +76,6 @@ class _IgnoreRule:
 
 
 def _load_ignore_rules(root: Path) -> list[_IgnoreRule]:
-    """Parse .gitignore and .openroundignore at folder root."""
     rules: list[_IgnoreRule] = []
     for filename in (".gitignore", ".openroundignore"):
         ignore_file = root / filename
@@ -114,119 +95,68 @@ def _load_ignore_rules(root: Path) -> list[_IgnoreRule]:
             anchored = line.startswith("/")
             if anchored:
                 line = line.lstrip("/")
-            if not line:
-                continue
-            rules.append(
-                _IgnoreRule(
-                    pattern=line,
-                    dir_only=dir_only,
-                    anchored=anchored,
-                    has_slash="/" in line,
+            if line:
+                rules.append(
+                    _IgnoreRule(
+                        pattern=line,
+                        dir_only=dir_only,
+                        anchored=anchored,
+                        has_slash="/" in line,
+                    )
                 )
-            )
     return rules
 
 
-def _matches_ignore_rules(
-    rel_posix: str,
-    name: str,
-    is_dir: bool,
-    rules: list[_IgnoreRule],
-) -> bool:
-    """Check whether a relative POSIX path matches any ignore rule."""
+def _matches_ignore_rules(rel_posix: str, name: str, is_dir: bool, rules: list[_IgnoreRule]) -> bool:
     for rule in rules:
         if rule.dir_only and not is_dir:
             continue
         if rule.anchored or rule.has_slash:
             if fnmatch.fnmatch(rel_posix, rule.pattern):
                 return True
-        else:
-            if fnmatch.fnmatch(name, rule.pattern) or fnmatch.fnmatch(rel_posix, rule.pattern):
-                return True
+        elif fnmatch.fnmatch(name, rule.pattern) or fnmatch.fnmatch(rel_posix, rule.pattern):
+            return True
     return False
 
 
-def _is_ignored(
-    rel_posix: str,
-    name: str,
-    is_dir: bool,
-    rules: list[_IgnoreRule],
-) -> bool:
-    """Check built-in ignore sets and custom ignore rules."""
+def _is_ignored(rel_posix: str, name: str, is_dir: bool, rules: list[_IgnoreRule]) -> bool:
     if is_dir:
         if name in IGNORED_DIRS:
             return True
     else:
-        if name in IGNORED_FILES:
-            return True
-        if any(name.endswith(suffix) for suffix in IGNORED_SUFFIXES):
+        if name in IGNORED_FILES or any(name.endswith(suffix) for suffix in IGNORED_SUFFIXES):
             return True
     return _matches_ignore_rules(rel_posix, name, is_dir, rules)
 
 
-def _normalize_manifest_rel_path(raw_path: str) -> str:
-    """Normalize and validate a relative POSIX path from openround.json."""
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        raise PackageError(
-            "INVALID_MANIFEST",
-            "locked_test_files entries must be non-empty relative paths.",
-        )
-    cleaned = raw_path.replace("\\", "/").strip()
-    if cleaned.startswith("/"):
-        raise PackageError(
-            "INVALID_MANIFEST",
-            f"locked_test_files path must be relative: {raw_path!r}",
-        )
-    posix = PurePosixPath(cleaned)
-    if ".." in posix.parts or str(posix) in ("", "."):
-        raise PackageError(
-            "INVALID_MANIFEST",
-            f"locked_test_files path cannot traverse outside folder: {raw_path!r}",
-        )
-    return posix.as_posix()
-
-
 def _validate_manifest(root: Path, filtered_files: set[str]) -> None:
-    """Parse openround.json and validate locked_test_files against filtered files."""
+    """Parse and validate openround.json locally using the canonical contract validator."""
     manifest_path = root / "openround.json"
     try:
-        raw_text = manifest_path.read_text(encoding="utf-8")
-        manifest = json.loads(raw_text)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise PackageError(
-            "INVALID_MANIFEST",
-            f"Failed to parse openround.json: {exc}",
-        ) from exc
+        raise PackageError("INVALID_MANIFEST", f"Failed to parse openround.json: {exc}") from exc
 
-    if not isinstance(manifest, dict):
-        raise PackageError(
-            "INVALID_MANIFEST",
-            "openround.json must contain a JSON object.",
-        )
+    def _file_exists(rel_posix: str) -> bool:
+        return rel_posix in filtered_files
 
-    locked = manifest.get("locked_test_files")
-    if not isinstance(locked, list) or len(locked) == 0:
-        raise PackageError(
-            "INVALID_MANIFEST",
-            "openround.json 'locked_test_files' must be a non-empty array of relative file paths.",
-        )
+    def _dir_has_files(rel_posix: str) -> tuple[bool, list[str]]:
+        prefix = f"{rel_posix.rstrip('/')}/"
+        matches = [f[len(prefix) :] for f in filtered_files if f.startswith(prefix)]
+        return len(matches) > 0, matches
 
-    missing_locked: list[str] = []
-    for entry in locked:
-        rel_path = _normalize_manifest_rel_path(entry)
-        if rel_path not in filtered_files:
-            missing_locked.append(rel_path)
-
-    if missing_locked:
-        raise PackageError(
-            "MISSING_REQUIRED_FILE",
-            f"Locked test file(s) missing from packaged folder: {', '.join(missing_locked)}",
-            details={"missing_files": missing_locked},
-        )
+    _, err_code, errors = validate_manifest_dict(
+        manifest,
+        file_exists=_file_exists,
+        dir_has_files=_dir_has_files,
+    )
+    if err_code is not None:
+        missing_locked = [e for e in errors if "locked_test_files" in e and "does not exist" in e]
+        final_code = "MISSING_REQUIRED_FILE" if missing_locked and len(missing_locked) == len(errors) else err_code
+        raise PackageError(final_code, "; ".join(errors), details={"errors": errors})
 
 
 def _collect_files(root: Path, rules: list[_IgnoreRule]) -> tuple[list[str], list[str]]:
-    """Walk root deterministically, returning (sorted_rel_files, sorted_stripped_paths)."""
     collected_files: list[str] = []
     stripped_paths: list[str] = []
 
@@ -234,24 +164,18 @@ def _collect_files(root: Path, rules: list[_IgnoreRule]) -> tuple[list[str], lis
         try:
             entries = sorted(current_dir.iterdir(), key=lambda p: p.name)
         except OSError as exc:
-            raise PackageError(
-                "INVALID_FOLDER_PATH",
-                f"Cannot read directory {current_dir}: {exc}",
-            ) from exc
+            raise PackageError("INVALID_FOLDER_PATH", f"Cannot read directory {current_dir}: {exc}") from exc
 
         for entry in entries:
             name = entry.name
             rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
-
             if entry.is_symlink():
                 stripped_paths.append(rel_posix)
                 continue
-
             is_dir = entry.is_dir()
             if _is_ignored(rel_posix, name, is_dir, rules):
                 stripped_paths.append(f"{rel_posix}/" if is_dir else rel_posix)
                 continue
-
             if is_dir:
                 _walk(entry, rel_posix)
             elif entry.is_file():
@@ -264,7 +188,6 @@ def _collect_files(root: Path, rules: list[_IgnoreRule]) -> tuple[list[str], lis
 
 
 def _build_deterministic_tar_gz(root: Path, rel_files: list[str]) -> bytes:
-    """Create a byte-for-byte deterministic .tar.gz archive in memory."""
     buf = io.BytesIO()
     with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
@@ -288,33 +211,24 @@ def _build_deterministic_tar_gz(root: Path, rel_files: list[str]) -> bytes:
 def package_folder(folder_path: str) -> PackageResult:
     """Validate, filter, and deterministically package an assessment folder."""
     if not isinstance(folder_path, str) or not folder_path.strip():
-        raise PackageError(
-            "INVALID_FOLDER_PATH",
-            "folder_path must be a non-empty directory path.",
-        )
+        raise PackageError("INVALID_FOLDER_PATH", "folder_path must be a non-empty directory path.")
 
     root = Path(folder_path).expanduser()
     if not root.exists() or not root.is_dir():
-        raise PackageError(
-            "INVALID_FOLDER_PATH",
-            f"Folder does not exist or is not a directory: {folder_path}",
-        )
+        raise PackageError("INVALID_FOLDER_PATH", f"Folder does not exist or is not a directory: {folder_path}")
     root = root.resolve()
 
     rules = _load_ignore_rules(root)
     rel_files, stripped_paths = _collect_files(root, rules)
 
     if len(rel_files) == 0:
-        raise PackageError(
-            "EMPTY_FOLDER",
-            "No files remain after applying ignore rules.",
-        )
+        raise PackageError("EMPTY_FOLDER", "No files remain after applying ignore rules.")
 
     if len(rel_files) > MAX_FILE_COUNT:
         raise PackageError(
             "FILE_COUNT_EXCEEDED",
-            f"File count {len(rel_files)} exceeds maximum of {MAX_FILE_COUNT}.",
-            details={"files_count": len(rel_files), "max_files": MAX_FILE_COUNT},
+            f"Filtered folder contains {len(rel_files)} files, exceeding the {MAX_FILE_COUNT} limit.",
+            details={"file_count": len(rel_files), "max_files": MAX_FILE_COUNT},
         )
 
     oversized: list[str] = []
@@ -322,18 +236,15 @@ def package_folder(folder_path: str) -> PackageResult:
         try:
             size = (root / rel_posix).stat().st_size
         except OSError as exc:
-            raise PackageError(
-                "INVALID_FOLDER_PATH",
-                f"Cannot stat file {rel_posix}: {exc}",
-            ) from exc
+            raise PackageError("INVALID_FOLDER_PATH", f"Cannot stat file {rel_posix}: {exc}") from exc
         if size > MAX_FILE_BYTES:
-            oversized.append(rel_posix)
+            oversized.append(f"{rel_posix} ({size} bytes)")
 
     if oversized:
         raise PackageError(
             "SINGLE_FILE_TOO_LARGE",
-            f"File(s) exceed {MAX_FILE_BYTES} bytes limit: {', '.join(oversized)}",
-            details={"paths": oversized, "max_file_bytes": MAX_FILE_BYTES},
+            f"{len(oversized)} file(s) exceed the 5 MB ({MAX_FILE_BYTES} bytes) single-file limit.",
+            details={"offending_paths": oversized},
         )
 
     filtered_set = set(rel_files)
@@ -341,7 +252,7 @@ def package_folder(folder_path: str) -> PackageResult:
     if missing_required:
         raise PackageError(
             "MISSING_REQUIRED_FILE",
-            f"Required file(s) missing: {', '.join(missing_required)}",
+            f"Missing required root file(s): {', '.join(missing_required)}",
             details={"missing_files": missing_required},
         )
 
@@ -352,11 +263,8 @@ def package_folder(folder_path: str) -> PackageResult:
     if compressed_size > MAX_ARCHIVE_BYTES:
         raise PackageError(
             "SIZE_LIMIT_EXCEEDED",
-            f"Compressed archive size {compressed_size} bytes exceeds limit of {MAX_ARCHIVE_BYTES} bytes.",
-            details={
-                "compressed_size_bytes": compressed_size,
-                "max_archive_bytes": MAX_ARCHIVE_BYTES,
-            },
+            f"Compressed archive is {compressed_size} bytes, exceeding the {MAX_ARCHIVE_BYTES} byte (50 MB) cap.",
+            details={"compressed_size_bytes": compressed_size, "max_compressed_size_bytes": MAX_ARCHIVE_BYTES},
         )
 
     sha256 = hashlib.sha256(archive_bytes).hexdigest()

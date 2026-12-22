@@ -7,33 +7,30 @@ import os
 import sqlite3
 import sys
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    __package__ = "runner"
+
+from openround_core.store import (
+    get_conn,
+    get_db_path,
+    get_storage_dir,
+    init_db,
+    utc_now_iso,
+)
 from runner.verifier import VerificationResult, verify_archive
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def resolve_paths(
     storage_dir: str | Path | None = None,
     db_path: str | Path | None = None,
 ) -> tuple[Path, Path]:
-    """Resolve storage_dir and db_path matching server/db.py defaults."""
-    repo_root = Path(__file__).resolve().parent.parent
-    resolved_storage = Path(
-        storage_dir
-        if storage_dir is not None
-        else (os.environ.get("OPENROUND_STORAGE_DIR") or (repo_root / ".openround_s3"))
-    )
-    resolved_db = Path(
-        db_path
-        if db_path is not None
-        else (os.environ.get("OPENROUND_DB_PATH") or (resolved_storage / "openround.db"))
-    )
+    """Resolve storage_dir and db_path using the shared store defaults."""
+    resolved_storage = get_storage_dir(storage_dir)
+    resolved_db = get_db_path(db_path=db_path, storage_dir=resolved_storage)
     return resolved_storage, resolved_db
 
 
@@ -44,66 +41,27 @@ def _resolve_api_url(api_url: str | None = None) -> str:
 
 def get_connection(db_path: str | Path) -> sqlite3.Connection:
     """Open SQLite connection configured with WAL mode and 5s busy timeout."""
-    path = Path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    return conn
+    return get_conn(db_path=db_path, autocommit_transactions=True)
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create core OpenRound lifecycle tables if they do not yet exist."""
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS assessments (
-            assessment_id TEXT PRIMARY KEY,
-            org_id TEXT,
-            created_by TEXT,
-            title TEXT,
-            current_revision INTEGER DEFAULT 0,
-            status TEXT NOT NULL DEFAULT 'draft',
-            locked_upload_id TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS assessment_uploads (
-            upload_id TEXT PRIMARY KEY,
-            assessment_id TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            source_type TEXT NOT NULL,
-            s3_archive_uri TEXT NOT NULL,
-            sha256 TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            error_code TEXT,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS assessment_verifications (
-            verification_id TEXT PRIMARY KEY,
-            assessment_id TEXT NOT NULL,
-            upload_id TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            failed_gate TEXT,
-            error_code TEXT,
-            errors_json TEXT,
-            checks_json TEXT,
-            logs_tail TEXT,
-            preview_url TEXT,
-            started_at TEXT,
-            finished_at TEXT
-        );
-        """
-    )
+    """Ensure canonical schema exists (delegated to openround_core.store)."""
+    row = conn.execute("PRAGMA database_list").fetchone()
+    db_file = row["file"] if row and row["file"] else None
+    init_db(db_path=db_file)
 
 
-def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
-    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
-    return {row["name"] for row in rows}
+def _update_current_gate(db_path: Path, verification_id: str, gate_name: str) -> None:
+    """Update current_gate live while verification progresses."""
+    conn = get_connection(db_path)
+    try:
+        conn.execute(
+            "UPDATE assessment_verifications SET current_gate = ? "
+            "WHERE verification_id = ? AND status = 'verifying'",
+            (gate_name, verification_id),
+        )
+    finally:
+        conn.close()
 
 
 def _update_completion(
@@ -116,7 +74,7 @@ def _update_completion(
     api_url: str,
 ) -> bool:
     """Persist verification result unless superseded while running. Returns True if applied."""
-    finished_at = _utc_now_iso()
+    finished_at = utc_now_iso()
     status = result["status"]
     preview_url = f"{api_url}/assessments/{assessment_id}/preview" if status == "verified" else None
 
@@ -126,7 +84,7 @@ def _update_completion(
             "SELECT status FROM assessment_verifications WHERE verification_id = ?",
             (verification_id,),
         ).fetchone()
-        if ver_row is None or ver_row["status"] == "superseded" or ver_row["status"] != "verifying":
+        if ver_row is None or ver_row["status"] != "verifying":
             conn.execute("ROLLBACK")
             return False
 
@@ -140,49 +98,23 @@ def _update_completion(
                 conn.execute("ROLLBACK")
                 return False
 
-        ver_cols = _table_columns(conn, "assessment_verifications")
-        assignments: list[str] = [
-            "status = ?",
-            "failed_gate = ?",
-            "error_code = ?",
-            "preview_url = ?",
-            "finished_at = ?",
-        ]
-        params: list[Any] = [
-            status,
-            result.get("failed_gate"),
-            result.get("error_code"),
-            preview_url,
-            finished_at,
-        ]
-
-        if "checks_json" in ver_cols:
-            assignments.append("checks_json = ?")
-            params.append(json.dumps(result.get("checks") or {}))
-        elif "checks" in ver_cols:
-            assignments.append("checks = ?")
-            params.append(json.dumps(result.get("checks") or {}))
-
-        if "errors_json" in ver_cols:
-            assignments.append("errors_json = ?")
-            params.append(json.dumps(result.get("errors") or []))
-        elif "errors" in ver_cols:
-            assignments.append("errors = ?")
-            params.append(json.dumps(result.get("errors") or []))
-
-        if "logs_tail" in ver_cols:
-            assignments.append("logs_tail = ?")
-            params.append(result.get("logs_tail"))
-
-        if "result_json" in ver_cols:
-            assignments.append("result_json = ?")
-            params.append(json.dumps(result))
-
-        params.append(verification_id)
         conn.execute(
-            f"UPDATE assessment_verifications SET {', '.join(assignments)} "
+            "UPDATE assessment_verifications "
+            "SET status = ?, current_gate = ?, failed_gate = ?, error_code = ?, "
+            "checks_json = ?, errors_json = ?, logs_tail = ?, preview_url = ?, finished_at = ? "
             "WHERE verification_id = ? AND status = 'verifying'",
-            params,
+            (
+                status,
+                result.get("failed_gate") or "DONE",
+                result.get("failed_gate"),
+                result.get("error_code"),
+                json.dumps(result.get("checks") or {}),
+                json.dumps(result.get("errors") or []),
+                result.get("logs_tail"),
+                preview_url,
+                finished_at,
+                verification_id,
+            ),
         )
 
         if asmt_row is not None and asmt_row["status"] != "locked_published":
@@ -218,11 +150,10 @@ def process_next_job(
     """Atomically claim and process the oldest queued verification job, if any."""
     resolved_storage, resolved_db = resolve_paths(storage_dir=storage_dir, db_path=db_path)
     resolved_api_url = _resolve_api_url(api_url)
+    init_db(db_path=resolved_db, storage_dir=resolved_storage)
 
     conn = get_connection(resolved_db)
     try:
-        ensure_schema(conn)
-
         conn.execute("BEGIN IMMEDIATE")
         try:
             job = conn.execute(
@@ -239,11 +170,11 @@ def process_next_job(
             assessment_id: str = job["assessment_id"]
             upload_id: str = job["upload_id"]
             revision: int = int(job["revision"])
-            started_at = _utc_now_iso()
+            started_at = utc_now_iso()
 
             cur = conn.execute(
                 "UPDATE assessment_verifications "
-                "SET status = 'verifying', started_at = ? "
+                "SET status = 'verifying', current_gate = 'HYGIENE_GATE', started_at = ? "
                 "WHERE verification_id = ? AND status = 'queued'",
                 (started_at, verification_id),
             )
@@ -279,6 +210,9 @@ def process_next_job(
                 "expected_starter_outcome": None,
                 "actual_starter_outcome": None,
                 "tests_summary": None,
+                "reference_solution_checked": False,
+                "reference_solution_passed": None,
+                "reference_tests_summary": None,
                 "locked_test_files": [],
                 "stripped_evaluator_files": [],
             },
@@ -294,6 +228,7 @@ def process_next_job(
                 storage_dir=resolved_storage,
                 assessment_id=assessment_id,
                 revision=revision,
+                on_gate=lambda gate: _update_current_gate(resolved_db, verification_id, gate),
             )
         except Exception as exc:
             result = {
@@ -308,6 +243,9 @@ def process_next_job(
                     "expected_starter_outcome": None,
                     "actual_starter_outcome": None,
                     "tests_summary": None,
+                    "reference_solution_checked": False,
+                    "reference_solution_passed": None,
+                    "reference_tests_summary": None,
                     "locked_test_files": [],
                     "stripped_evaluator_files": [],
                 },

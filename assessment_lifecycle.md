@@ -5,8 +5,8 @@
 | Table | Core Columns |
 | :--- | :--- |
 | **`assessments`** | `assessment_id (PK)`, `org_id`, `created_by`, `title`, `current_revision`, `status`, `locked_upload_id`, `created_at`, `updated_at` |
-| **`assessment_uploads`** | `upload_id (PK)`, `assessment_id (FK)`, `revision`, `source_type` (`mcp \| web_zip`), `s3_archive_uri`, `sha256`, `size_bytes`, `status`, `error_code`, `created_at` |
-| **`assessment_verifications`** | `verification_id (PK)`, `assessment_id (FK)`, `upload_id (FK)`, `revision`, `status`, `failed_gate`, `error_code`, `preview_url`, `started_at`, `finished_at` |
+| **`assessment_uploads`** | `upload_id (PK)`, `assessment_id (FK)`, `revision`, `source_type` (`mcp \| web_zip`), `s3_archive_uri`, `sha256`, `size_bytes`, `files_count`, `status`, `error_code`, `created_at` |
+| **`assessment_verifications`** | `verification_id (PK)`, `assessment_id (FK)`, `upload_id (FK)`, `revision`, `status`, `current_gate`, `failed_gate`, `error_code`, `checks_json`, `errors_json`, `logs_tail`, `preview_url`, `started_at`, `finished_at` |
 
 ---
 
@@ -27,6 +27,7 @@
 | `verifying` | Running Gates 1–4 (Hygiene → Manifest → Setup/Smoke → Locked Tests). |
 | `verified` | All 4 gates passed; preview URL ready for review. |
 | `failed` | Failed a gate (`SIZE_LIMIT_EXCEEDED`, `INVALID_MANIFEST`, `SETUP_FAILED`, `TEST_TIMEOUT`, etc.). |
+| `superseded` | Cancelled/replaced by a newer upload revision or newer verification request. |
 
 ### `assessments.status`
 | Status | Meaning |
