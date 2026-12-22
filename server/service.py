@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import os
 import shutil
 import tempfile
-import uuid
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from openround_core.contracts import LIMITS
-from openround_core.store import get_conn, resolve_s3_uri, utc_now_iso
+from openround_core.models import EntityNotFoundError, InvalidStateError
+from openround_core.repository import AssessmentRepository, SQLiteAssessmentRepository
+from openround_core.store import resolve_s3_uri, utc_now_iso
 
 MAX_COMPRESSED_BYTES = LIMITS["max_compressed_size_bytes"]
 MAX_FILES_COUNT = LIMITS["max_files"]
@@ -34,13 +35,15 @@ class ServiceError(Exception):
         return {"error": {"code": self.code, "message": self.message}}
 
 
-def _parse_json_column(raw: str | None, default: Any) -> Any:
-    if not raw:
-        return default
+@contextmanager
+def _map_repo_errors() -> Iterator[None]:
+    """Translate domain repository exceptions into HTTP-mapped ServiceErrors."""
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return default
+        yield
+    except EntityNotFoundError as exc:
+        raise ServiceError(404, exc.code, exc.message) from exc
+    except InvalidStateError as exc:
+        raise ServiceError(409, exc.code, exc.message) from exc
 
 
 def _compute_file_sha256(path: Path) -> tuple[str, int]:
@@ -64,25 +67,11 @@ def _count_zip_files(raw_zip: bytes) -> int:
 class AssessmentService:
     """Shared state machine used by both REST API (MCP) and HTML Dashboard."""
 
+    def __init__(self, repo: AssessmentRepository | None = None) -> None:
+        self._repo: AssessmentRepository = repo or SQLiteAssessmentRepository()
+
     def list_assessments(self, org_id: str | None = None) -> list[dict[str, Any]]:
-        conn = get_conn()
-        try:
-            if org_id is not None:
-                rows = conn.execute(
-                    "SELECT assessment_id, org_id, created_by, title, current_revision, "
-                    "status, locked_upload_id, created_at, updated_at "
-                    "FROM assessments WHERE org_id = ? ORDER BY updated_at DESC, created_at DESC",
-                    (org_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT assessment_id, org_id, created_by, title, current_revision, "
-                    "status, locked_upload_id, created_at, updated_at "
-                    "FROM assessments ORDER BY updated_at DESC, created_at DESC"
-                ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        return [asmt.to_summary_dict() for asmt in self._repo.list_assessments(org_id=org_id)]
 
     def init_upload(
         self,
@@ -99,7 +88,7 @@ class AssessmentService:
     ) -> dict[str, Any]:
         if not isinstance(sha256, str) or not sha256.strip():
             raise ServiceError(400, "INVALID_REQUEST", "sha256 must be a non-empty string")
-        sha256 = sha256.strip().lower()
+        normalized_sha = sha256.strip().lower()
 
         if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
             raise ServiceError(400, "INVALID_REQUEST", "size_bytes must be a non-negative integer")
@@ -120,405 +109,164 @@ class AssessmentService:
                 f"File count {files_count} exceeds limit of {MAX_FILES_COUNT}",
             )
 
-        conn = get_conn()
-        try:
-            now = utc_now_iso()
-            is_new = not assessment_id
-            current_revision = 0
-
-            if assessment_id:
-                asmt = conn.execute(
-                    "SELECT * FROM assessments WHERE assessment_id = ?",
-                    (assessment_id,),
-                ).fetchone()
-                if asmt is None or asmt["org_id"] != org_id:
-                    raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
-                if asmt["status"] == "locked_published":
-                    raise ServiceError(
-                        409,
-                        "ASSESSMENT_LOCKED",
-                        f"Assessment '{assessment_id}' is locked_published and immutable",
-                    )
-
-                current_revision = int(asmt["current_revision"])
-                latest_upload = conn.execute(
-                    "SELECT sha256 FROM assessment_uploads "
-                    "WHERE assessment_id = ? AND status = 'uploaded' "
-                    "ORDER BY revision DESC, created_at DESC LIMIT 1",
-                    (assessment_id,),
-                ).fetchone()
-                if latest_upload and latest_upload["sha256"].lower() == sha256:
-                    latest_ver = conn.execute(
-                        "SELECT status FROM assessment_verifications "
-                        "WHERE assessment_id = ? ORDER BY rowid DESC LIMIT 1",
-                        (assessment_id,),
-                    ).fetchone()
-                    ver_status = latest_ver["status"] if latest_ver else asmt["status"]
-                    if ver_status == "queued":
-                        ver_status = "verifying"
-                    return {
-                        "assessment_id": assessment_id,
-                        "revision": current_revision,
-                        "status": "no_changes_detected",
-                        "sha256": sha256,
-                        "current_verification_status": ver_status,
-                    }
-            else:
-                assessment_id = f"asmt_{uuid.uuid4().hex[:8]}"
-
-            next_rev = current_revision + 1
-            upload_id = f"upl_{uuid.uuid4().hex[:8]}"
-            ext = "zip" if source_type == "web_zip" else "tar.gz"
-            s3_archive_uri = f"local-s3://{assessment_id}/uploads/{upload_id}/archive.{ext}"
-
-            if is_new:
-                conn.execute(
-                    "INSERT INTO assessments "
-                    "(assessment_id, org_id, created_by, title, current_revision, status, locked_upload_id, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (assessment_id, org_id, created_by, title, 0, "draft", None, now, now),
-                )
-
-            conn.execute(
-                "INSERT INTO assessment_uploads "
-                "(upload_id, assessment_id, revision, source_type, s3_archive_uri, sha256, size_bytes, files_count, status, error_code, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    upload_id,
-                    assessment_id,
-                    next_rev,
-                    source_type,
-                    s3_archive_uri,
-                    sha256,
-                    size_bytes,
-                    files_count,
-                    "uploading",
-                    None,
-                    now,
-                ),
+        with _map_repo_errors():
+            res = self._repo.init_upload(
+                sha256=normalized_sha,
+                size_bytes=size_bytes,
+                files_count=files_count,
+                assessment_id=assessment_id,
+                source_type=source_type,
+                org_id=org_id,
+                created_by=created_by,
+                title=title,
+                now_iso=utc_now_iso(),
             )
-            conn.commit()
+
+        if res.deduplicated:
             return {
-                "assessment_id": assessment_id,
-                "upload_id": upload_id,
-                "revision": next_rev,
-                "status": "uploading",
-                "upload_url": f"{base_url}/v1/storage/upload/{upload_id}",
-                "s3_archive_uri": s3_archive_uri,
+                "assessment_id": res.assessment_id,
+                "revision": res.revision,
+                "status": "no_changes_detected",
+                "sha256": res.sha256,
+                "current_verification_status": res.current_verification_status,
             }
-        finally:
-            conn.close()
 
-    def store_upload_bytes(self, upload_id: str, data: bytes) -> dict[str, Any]:
-        conn = get_conn()
-        try:
-            upload = conn.execute(
-                "SELECT * FROM assessment_uploads WHERE upload_id = ?",
-                (upload_id,),
-            ).fetchone()
-            if upload is None:
-                raise ServiceError(404, "UPLOAD_NOT_FOUND", f"Upload '{upload_id}' not found")
-            if upload["status"] != "uploading":
-                raise ServiceError(
-                    409,
-                    "INVALID_UPLOAD_STATE",
-                    f"Upload '{upload_id}' has status '{upload['status']}' and cannot accept data",
-                )
-            if len(data) > MAX_COMPRESSED_BYTES:
-                conn.execute(
-                    "UPDATE assessment_uploads SET status = 'upload_failed', error_code = 'SIZE_LIMIT_EXCEEDED' "
-                    "WHERE upload_id = ?",
-                    (upload_id,),
-                )
-                conn.commit()
-                raise ServiceError(
-                    413,
-                    "SIZE_LIMIT_EXCEEDED",
-                    f"Archive exceeds maximum allowed size of {MAX_COMPRESSED_BYTES} bytes",
-                )
+        return {
+            "assessment_id": res.assessment_id,
+            "upload_id": res.upload_id,
+            "revision": res.revision,
+            "status": "uploading",
+            "upload_url": f"{base_url}/v1/storage/upload/{res.upload_id}",
+            "s3_archive_uri": res.s3_archive_uri,
+        }
 
-            dest_path = resolve_s3_uri(upload["s3_archive_uri"])
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=dest_path.parent, delete=False) as tmp:
-                tmp.write(data)
-                tmp_path = Path(tmp.name)
-            try:
-                os.replace(tmp_path, dest_path)
-            except Exception:
-                tmp_path.unlink(missing_ok=True)
-                raise
-            return {"upload_id": upload_id, "bytes_written": len(data)}
-        finally:
-            conn.close()
+    def store_upload_bytes(self, upload_id: str, data: bytes, org_id: str | None = None) -> dict[str, Any]:
+        upload = self._repo.get_upload(upload_id, org_id=org_id)
+        if upload is None:
+            raise ServiceError(404, "UPLOAD_NOT_FOUND", f"Upload '{upload_id}' not found")
+        with _map_repo_errors():
+            upload.ensure_accepting_data(action="accept data")
 
-    def mark_upload_failed(self, upload_id: str, error_code: str) -> None:
-        conn = get_conn()
-        try:
-            conn.execute(
-                "UPDATE assessment_uploads SET status = 'upload_failed', error_code = ? WHERE upload_id = ?",
-                (error_code, upload_id),
+        if len(data) > MAX_COMPRESSED_BYTES:
+            self._repo.mark_upload_failed(upload_id, "SIZE_LIMIT_EXCEEDED", org_id=org_id)
+            raise ServiceError(
+                413,
+                "SIZE_LIMIT_EXCEEDED",
+                f"Archive exceeds maximum allowed size of {MAX_COMPRESSED_BYTES} bytes",
             )
-            conn.commit()
-        finally:
-            conn.close()
+
+        dest_path = resolve_s3_uri(upload.s3_archive_uri)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dest_path.parent, delete=False) as tmp:
+            tmp.write(data)
+            tmp_path = Path(tmp.name)
+        try:
+            os.replace(tmp_path, dest_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return {"upload_id": upload_id, "bytes_written": len(data)}
+
+    def mark_upload_failed(self, upload_id: str, error_code: str, org_id: str | None = None) -> None:
+        self._repo.mark_upload_failed(upload_id, error_code, org_id=org_id)
 
     def complete_upload(self, upload_id: str, org_id: str | None = None) -> dict[str, Any]:
-        conn = get_conn()
-        try:
-            upload = conn.execute(
-                "SELECT * FROM assessment_uploads WHERE upload_id = ?",
-                (upload_id,),
-            ).fetchone()
-            if upload is None:
-                raise ServiceError(404, "UPLOAD_NOT_FOUND", f"Upload '{upload_id}' not found")
-            if org_id is not None:
-                asmt = conn.execute(
-                    "SELECT org_id FROM assessments WHERE assessment_id = ?",
-                    (upload["assessment_id"],),
-                ).fetchone()
-                if asmt is None or asmt["org_id"] != org_id:
-                    raise ServiceError(404, "UPLOAD_NOT_FOUND", f"Upload '{upload_id}' not found")
-            if upload["status"] != "uploading":
-                raise ServiceError(
-                    409,
-                    "INVALID_UPLOAD_STATE",
-                    f"Upload '{upload_id}' has status '{upload['status']}' and cannot be completed",
-                )
+        upload = self._repo.get_upload(upload_id, org_id=org_id)
+        if upload is None:
+            raise ServiceError(404, "UPLOAD_NOT_FOUND", f"Upload '{upload_id}' not found")
+        with _map_repo_errors():
+            upload.ensure_accepting_data(action="be completed")
 
-            dest_path = resolve_s3_uri(upload["s3_archive_uri"])
-            if not dest_path.is_file():
-                conn.execute(
-                    "UPDATE assessment_uploads SET status = 'upload_failed', error_code = 'ARCHIVE_NOT_FOUND' "
-                    "WHERE upload_id = ?",
-                    (upload_id,),
-                )
-                conn.commit()
-                raise ServiceError(400, "ARCHIVE_NOT_FOUND", "Uploaded archive was not found in local S3 storage")
+        dest_path = resolve_s3_uri(upload.s3_archive_uri)
+        if not dest_path.is_file():
+            self._repo.mark_upload_failed(upload_id, "ARCHIVE_NOT_FOUND", org_id=org_id)
+            raise ServiceError(400, "ARCHIVE_NOT_FOUND", "Uploaded archive was not found in local S3 storage")
 
-            actual_sha256, actual_size = _compute_file_sha256(dest_path)
-            if actual_sha256.lower() != upload["sha256"].lower():
-                conn.execute(
-                    "UPDATE assessment_uploads SET status = 'upload_failed', error_code = 'CHECKSUM_MISMATCH' "
-                    "WHERE upload_id = ?",
-                    (upload_id,),
-                )
-                conn.commit()
-                raise ServiceError(
-                    400,
-                    "CHECKSUM_MISMATCH",
-                    f"Expected sha256 {upload['sha256']}, got {actual_sha256}",
-                )
-
-            now = utc_now_iso()
-            assessment_id = upload["assessment_id"]
-            revision = int(upload["revision"])
-
-            conn.execute(
-                "UPDATE assessment_uploads SET status = 'uploaded', size_bytes = ?, error_code = NULL "
-                "WHERE upload_id = ?",
-                (actual_size, upload_id),
+        actual_sha256, actual_size = _compute_file_sha256(dest_path)
+        if actual_sha256.lower() != upload.sha256.lower():
+            self._repo.mark_upload_failed(upload_id, "CHECKSUM_MISMATCH", org_id=org_id)
+            raise ServiceError(
+                400,
+                "CHECKSUM_MISMATCH",
+                f"Expected sha256 {upload.sha256}, got {actual_sha256}",
             )
-            conn.execute(
-                "UPDATE assessments SET current_revision = ?, status = 'draft', updated_at = ? "
-                "WHERE assessment_id = ?",
-                (revision, now, assessment_id),
+
+        with _map_repo_errors():
+            asmt, completed_upload = self._repo.complete_upload(
+                upload_id=upload_id,
+                actual_size=actual_size,
+                now_iso=utc_now_iso(),
             )
-            conn.execute(
-                "UPDATE assessment_verifications SET status = 'superseded', finished_at = COALESCE(finished_at, ?) "
-                "WHERE assessment_id = ? AND status IN ('queued', 'verifying')",
-                (now, assessment_id),
-            )
-            conn.commit()
-            return {
-                "assessment_id": assessment_id,
-                "upload_id": upload_id,
-                "revision": revision,
-                "status": "uploaded",
-                "sha256": upload["sha256"],
-                "compressed_size_bytes": actual_size,
-                "s3_archive_uri": upload["s3_archive_uri"],
-                "next_step": f"Call verify_assessment with assessment_id='{assessment_id}'.",
-            }
-        finally:
-            conn.close()
+
+        return {
+            "assessment_id": asmt.assessment_id,
+            "upload_id": completed_upload.upload_id,
+            "revision": completed_upload.revision,
+            "status": completed_upload.status.value,
+            "sha256": completed_upload.sha256,
+            "compressed_size_bytes": actual_size,
+            "s3_archive_uri": completed_upload.s3_archive_uri,
+            "next_step": f"Call verify_assessment with assessment_id='{asmt.assessment_id}'.",
+        }
 
     def enqueue_verification(self, assessment_id: str, base_url: str, org_id: str | None = None) -> dict[str, Any]:
-        conn = get_conn()
-        try:
-            asmt = conn.execute(
-                "SELECT * FROM assessments WHERE assessment_id = ?",
-                (assessment_id,),
-            ).fetchone()
-            if asmt is None or (org_id is not None and asmt["org_id"] != org_id):
-                raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
-            if asmt["status"] == "locked_published":
-                raise ServiceError(
-                    409,
-                    "ASSESSMENT_LOCKED",
-                    f"Assessment '{assessment_id}' is already locked_published",
-                )
-
-            revision = int(asmt["current_revision"])
-            upload = conn.execute(
-                "SELECT * FROM assessment_uploads "
-                "WHERE assessment_id = ? AND revision = ? AND status = 'uploaded' "
-                "ORDER BY created_at DESC LIMIT 1",
-                (assessment_id, revision),
-            ).fetchone()
-            if upload is None:
-                raise ServiceError(
-                    409,
-                    "NO_UPLOAD_READY",
-                    f"No completed upload found for assessment '{assessment_id}' revision {revision}",
-                )
-
-            now = utc_now_iso()
-            verification_id = f"ver_{uuid.uuid4().hex[:8]}"
-
-            conn.execute(
-                "UPDATE assessment_verifications SET status = 'superseded', finished_at = COALESCE(finished_at, ?) "
-                "WHERE assessment_id = ? AND status IN ('queued', 'verifying')",
-                (now, assessment_id),
+        preview_url = f"{base_url}/assessments/{assessment_id}/preview"
+        with _map_repo_errors():
+            ver = self._repo.enqueue_verification(
+                assessment_id=assessment_id,
+                preview_url=preview_url,
+                now_iso=utc_now_iso(),
+                org_id=org_id,
             )
-            conn.execute(
-                "INSERT INTO assessment_verifications "
-                "(verification_id, assessment_id, upload_id, revision, status, current_gate, "
-                "failed_gate, error_code, checks_json, errors_json, logs_tail, preview_url, started_at, finished_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    verification_id,
-                    assessment_id,
-                    upload["upload_id"],
-                    revision,
-                    "queued",
-                    "HYGIENE_GATE",
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    f"{base_url}/assessments/{assessment_id}/preview",
-                    None,
-                    None,
-                ),
-            )
-            conn.execute(
-                "UPDATE assessments SET status = 'verifying', updated_at = ? WHERE assessment_id = ?",
-                (now, assessment_id),
-            )
-            conn.commit()
-            return {
-                "assessment_id": assessment_id,
-                "verification_id": verification_id,
-                "revision": revision,
-                "status": "verifying",
-                "poll_interval_sec": 2,
-            }
-        finally:
-            conn.close()
+
+        return {
+            "assessment_id": ver.assessment_id,
+            "verification_id": ver.verification_id,
+            "revision": ver.revision,
+            "status": "verifying",
+            "poll_interval_sec": 2,
+        }
 
     def get_status_payload(self, assessment_id: str, base_url: str, org_id: str | None = None) -> dict[str, Any]:
-        conn = get_conn()
-        try:
-            asmt = conn.execute(
-                "SELECT * FROM assessments WHERE assessment_id = ?",
-                (assessment_id,),
-            ).fetchone()
-            if asmt is None or (org_id is not None and asmt["org_id"] != org_id):
-                raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
+        snapshot = self._repo.get_status_snapshot(assessment_id, org_id=org_id)
+        if snapshot is None:
+            raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
 
-            revision = int(asmt["current_revision"])
-            ver = conn.execute(
-                "SELECT * FROM assessment_verifications "
-                "WHERE assessment_id = ? AND revision = ? ORDER BY rowid DESC LIMIT 1",
-                (assessment_id, revision),
-            ).fetchone()
-            if ver is None:
-                ver = conn.execute(
-                    "SELECT * FROM assessment_verifications "
-                    "WHERE assessment_id = ? ORDER BY rowid DESC LIMIT 1",
-                    (assessment_id,),
-                ).fetchone()
-
-            if asmt["status"] == "locked_published":
-                effective_status = "locked_published"
-            elif ver is not None and int(ver["revision"]) == revision:
-                effective_status = "verifying" if ver["status"] in ("queued", "verifying") else ver["status"]
-            else:
-                effective_status = asmt["status"]
-
-            preview_url = (ver["preview_url"] if ver and ver["preview_url"] else None) or (
-                f"{base_url}/assessments/{assessment_id}/preview"
-            )
-            return {
-                "assessment_id": assessment_id,
-                "title": asmt["title"],
-                "revision": revision,
-                "status": effective_status,
-                "verification_id": ver["verification_id"] if ver else None,
-                "current_gate": ver["current_gate"] if ver else None,
-                "checks": _parse_json_column(ver["checks_json"] if ver else None, None),
-                "failed_gate": ver["failed_gate"] if ver else None,
-                "error_code": ver["error_code"] if ver else None,
-                "errors": _parse_json_column(ver["errors_json"] if ver else None, []),
-                "logs_tail": ver["logs_tail"] if ver else None,
-                "preview_url": preview_url,
-                "dashboard_lock_url": f"{base_url}/assessments/{assessment_id}/preview",
-                "locked_upload_id": asmt["locked_upload_id"],
-            }
-        finally:
-            conn.close()
+        asmt, ver = snapshot
+        effective_status = asmt.effective_status(ver)
+        preview_url = (ver.preview_url if ver and ver.preview_url else None) or (
+            f"{base_url}/assessments/{assessment_id}/preview"
+        )
+        return {
+            "assessment_id": asmt.assessment_id,
+            "title": asmt.title,
+            "revision": asmt.current_revision,
+            "status": effective_status,
+            "verification_id": ver.verification_id if ver else None,
+            "current_gate": ver.current_gate if ver else None,
+            "checks": ver.checks if ver else None,
+            "failed_gate": ver.failed_gate if ver else None,
+            "error_code": ver.error_code if ver else None,
+            "errors": ver.errors if ver else [],
+            "logs_tail": ver.logs_tail if ver else None,
+            "preview_url": preview_url,
+            "dashboard_lock_url": f"{base_url}/assessments/{assessment_id}/preview",
+            "locked_upload_id": asmt.locked_upload_id,
+        }
 
     def lock_assessment(self, assessment_id: str, org_id: str | None = None) -> dict[str, Any]:
-        conn = get_conn()
-        try:
-            asmt = conn.execute(
-                "SELECT * FROM assessments WHERE assessment_id = ?",
-                (assessment_id,),
-            ).fetchone()
-            if asmt is None or (org_id is not None and asmt["org_id"] != org_id):
-                raise ServiceError(404, "ASSESSMENT_NOT_FOUND", f"Assessment '{assessment_id}' not found")
-            if asmt["status"] == "locked_published":
-                raise ServiceError(409, "ASSESSMENT_LOCKED", f"Assessment '{assessment_id}' is already locked")
-
-            revision = int(asmt["current_revision"])
-            ver = conn.execute(
-                "SELECT * FROM assessment_verifications "
-                "WHERE assessment_id = ? AND revision = ? ORDER BY rowid DESC LIMIT 1",
-                (assessment_id, revision),
-            ).fetchone()
-            is_verified = asmt["status"] == "verified" or (ver is not None and ver["status"] == "verified")
-            if not is_verified:
-                raise ServiceError(
-                    409,
-                    "ASSESSMENT_NOT_VERIFIED",
-                    f"Assessment '{assessment_id}' must have status 'verified' before locking",
-                )
-
-            locked_upload_id = ver["upload_id"] if ver else None
-            if not locked_upload_id:
-                upl = conn.execute(
-                    "SELECT upload_id FROM assessment_uploads "
-                    "WHERE assessment_id = ? AND revision = ? AND status = 'uploaded' "
-                    "ORDER BY created_at DESC LIMIT 1",
-                    (assessment_id, revision),
-                ).fetchone()
-                locked_upload_id = upl["upload_id"] if upl else None
-
-            now = utc_now_iso()
-            conn.execute(
-                "UPDATE assessments SET status = 'locked_published', locked_upload_id = ?, updated_at = ? "
-                "WHERE assessment_id = ?",
-                (locked_upload_id, now, assessment_id),
+        with _map_repo_errors():
+            locked = self._repo.lock_assessment(
+                assessment_id,
+                now_iso=utc_now_iso(),
+                org_id=org_id,
             )
-            conn.commit()
-            return {
-                "assessment_id": assessment_id,
-                "status": "locked_published",
-                "locked_upload_id": locked_upload_id,
-            }
-        finally:
-            conn.close()
+
+        return {
+            "assessment_id": locked.assessment_id,
+            "status": locked.status.value,
+            "locked_upload_id": locked.locked_upload_id,
+        }
 
     def ingest_dashboard_zip(
         self,
@@ -526,6 +274,7 @@ class AssessmentService:
         archive_bytes: bytes,
         base_url: str,
         assessment_id: str | None = None,
+        org_id: str = "org_local",
     ) -> str:
         """Run the unified upload -> complete -> verify pipeline for browser .zip uploads."""
         if not archive_bytes:
@@ -546,15 +295,18 @@ class AssessmentService:
             base_url=base_url,
             assessment_id=assessment_id,
             source_type="web_zip",
+            org_id=org_id,
             created_by="web_user",
         )
         aid = init_res["assessment_id"]
         if init_res.get("status") == "no_changes_detected":
+            if init_res.get("current_verification_status") in ("failed", "superseded"):
+                self.enqueue_verification(aid, base_url, org_id=org_id)
             return aid
 
-        self.store_upload_bytes(init_res["upload_id"], archive_bytes)
-        self.complete_upload(init_res["upload_id"])
-        self.enqueue_verification(aid, base_url)
+        self.store_upload_bytes(init_res["upload_id"], archive_bytes, org_id=org_id)
+        self.complete_upload(init_res["upload_id"], org_id=org_id)
+        self.enqueue_verification(aid, base_url, org_id=org_id)
         return aid
 
     def cleanup_expired_artifacts(self, retention_days: int = 14) -> dict[str, int]:
@@ -565,64 +317,19 @@ class AssessmentService:
             .isoformat()
             .replace("+00:00", "Z")
         )
-        deleted_uploads = 0
-        archived_assessments = 0
-        conn = get_conn()
-        try:
-            stale_uploads = conn.execute(
-                """
-                SELECT u.upload_id, u.assessment_id, u.s3_archive_uri
-                FROM assessment_uploads u
-                JOIN assessments a ON a.assessment_id = u.assessment_id
-                WHERE u.created_at < ?
-                  AND a.status != 'locked_published'
-                  AND (a.locked_upload_id IS NULL OR a.locked_upload_id != u.upload_id)
-                  AND u.upload_id NOT IN (
-                      SELECT upload_id FROM assessment_verifications
-                      WHERE status IN ('queued', 'verifying')
-                  )
-                """,
-                (cutoff_iso,),
-            ).fetchall()
+        purged_uploads, archived_assessments = self._repo.cleanup_expired_artifacts(
+            cutoff_iso=cutoff_iso,
+            now_iso=utc_now_iso(),
+        )
+        for upload in purged_uploads:
+            try:
+                archive_path = resolve_s3_uri(upload.s3_archive_uri)
+                if archive_path.parent.is_dir():
+                    shutil.rmtree(archive_path.parent, ignore_errors=True)
+            except ValueError:
+                pass
 
-            for row in stale_uploads:
-                try:
-                    archive_path = resolve_s3_uri(row["s3_archive_uri"])
-                    if archive_path.parent.is_dir():
-                        shutil.rmtree(archive_path.parent, ignore_errors=True)
-                except ValueError:
-                    pass
-                conn.execute(
-                    "DELETE FROM assessment_verifications WHERE upload_id = ?",
-                    (row["upload_id"],),
-                )
-                conn.execute(
-                    "DELETE FROM assessment_uploads WHERE upload_id = ?",
-                    (row["upload_id"],),
-                )
-                deleted_uploads += 1
-
-            stale_drafts = conn.execute(
-                """
-                SELECT assessment_id FROM assessments
-                WHERE status IN ('draft', 'failed')
-                  AND updated_at < ?
-                  AND assessment_id NOT IN (SELECT DISTINCT assessment_id FROM assessment_uploads)
-                """,
-                (cutoff_iso,),
-            ).fetchall()
-            now = utc_now_iso()
-            for row in stale_drafts:
-                conn.execute(
-                    "UPDATE assessments SET status = 'archived', updated_at = ? WHERE assessment_id = ?",
-                    (now, row["assessment_id"]),
-                )
-                archived_assessments += 1
-
-            conn.commit()
-            return {
-                "deleted_uploads": deleted_uploads,
-                "archived_assessments": archived_assessments,
-            }
-        finally:
-            conn.close()
+        return {
+            "deleted_uploads": len(purged_uploads),
+            "archived_assessments": archived_assessments,
+        }
